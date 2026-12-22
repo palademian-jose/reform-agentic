@@ -145,4 +145,5 @@ npm run typecheck
 
 The tests run the real server against the tea shop. They use Chromium when it's
 installed, and otherwise a stand-in that runs the page's scripts without drawing
-it. Set `REFORM_TEST_BROWSER=chromium` to insist on Chromium.
+it. Set `REFORM_TEST_BROWSER=chromium` to insist on Chromium, as the GitHub check
+does. `npm run --workspace @reform/agent shots` saves pictures of Reform's page.
