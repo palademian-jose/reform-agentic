@@ -144,7 +144,8 @@ class DomPage {
     this.#addMissingFeatures(window);
     for (const script of this.#context.initScripts) window.eval(`(${script})()`);
 
-    for (const script of Array.from(window.document.querySelectorAll("script[src]"))) {
+    // Scripts run once the page is parsed, which is only what a browser does for deferred ones.
+    for (const script of Array.from(window.document.querySelectorAll("script[src][defer], script[src][type=module]"))) {
       const src = new URL(script.getAttribute("src")!, url).toString();
       // A block scope keeps one page's `const` names apart from the window's.
       const code = `{${await (await this.#request(src)).text()}\n}\n//# sourceURL=${src}`;

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { chromium, type Page } from "playwright";
 import { normalizeRunConfig } from "../src/config.ts";
 import { startAgentServer } from "../src/server.ts";
+import { checkLayout } from "./layoutCheck.ts";
 
 /** Walks through Reform's page in Chromium with the tea shop, and saves a picture of each state. */
 const outDir = fileURLToPath(new URL("../runtime/page-shots", import.meta.url));
@@ -31,8 +32,9 @@ async function shoot(page: Page, name: string) {
     await page.setViewportSize(viewport);
     // Lets the seam finish moving.
     await page.waitForTimeout(800);
-    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-    if (overflow > 0) errors.push(`${name} is ${overflow}px too wide on ${size}`);
+    const { faults, outline } = await page.evaluate(checkLayout);
+    errors.push(...faults.map((fault) => `${name}, ${size}: ${fault}`));
+    console.log(`\n${name}, ${size}\n${outline.join("\n")}`);
     await page.screenshot({ path: path.join(outDir, `${name}-${size}.png`), fullPage: true });
   }
   await page.setViewportSize(sizes.desktop);
