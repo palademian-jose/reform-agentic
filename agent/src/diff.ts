@@ -1,3 +1,11 @@
+const contextLines = 3;
+
+/** Replaces the first match only, and takes `after` literally, `$` signs included. */
+export function replaceFirst(content: string, before: string, after: string) {
+  return content.replace(before, () => after);
+}
+
+/** One hunk that spans everything that changed, with a few unchanged lines around it. */
 export function createUnifiedDiff(filePath: string, before: string, after: string) {
   const beforeLines = before.split("\n");
   const afterLines = after.split("\n");
@@ -11,29 +19,32 @@ export function createUnifiedDiff(filePath: string, before: string, after: strin
     start += 1;
   }
 
-  let beforeEnd = beforeLines.length - 1;
-  let afterEnd = afterLines.length - 1;
+  let beforeEnd = beforeLines.length;
+  let afterEnd = afterLines.length;
 
   while (
-    beforeEnd >= start &&
-    afterEnd >= start &&
-    beforeLines[beforeEnd] === afterLines[afterEnd]
+    beforeEnd > start &&
+    afterEnd > start &&
+    beforeLines[beforeEnd - 1] === afterLines[afterEnd - 1]
   ) {
     beforeEnd -= 1;
     afterEnd -= 1;
   }
 
-  const removed = beforeLines.slice(start, beforeEnd + 1);
-  const added = afterLines.slice(start, afterEnd + 1);
-  const hunkStart = start + 1;
-  const beforeCount = Math.max(removed.length, 1);
-  const afterCount = Math.max(added.length, 1);
+  const lead = beforeLines.slice(Math.max(0, start - contextLines), start);
+  const trail = beforeLines.slice(beforeEnd, beforeEnd + contextLines);
+  const removed = beforeLines.slice(start, beforeEnd);
+  const added = afterLines.slice(start, afterEnd);
+  const hunkStart = start - lead.length + 1;
+  const unchanged = lead.length + trail.length;
 
   return [
     `--- a/${filePath}`,
     `+++ b/${filePath}`,
-    `@@ -${hunkStart},${beforeCount} +${hunkStart},${afterCount} @@`,
+    `@@ -${hunkStart},${removed.length + unchanged} +${hunkStart},${added.length + unchanged} @@`,
+    ...lead.map((line) => ` ${line}`),
     ...removed.map((line) => `-${line}`),
     ...added.map((line) => `+${line}`),
+    ...trail.map((line) => ` ${line}`),
   ].join("\n");
 }

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Checkout, Leaf and Kettle</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/checkout.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <a class="name" href="/">Leaf and Kettle</a>
+    </header>
+    <main>
+      <h1>Delivery details</h1>
+      <form id="order">
+        <label for="name">Name</label>
+        <input id="name" name="name" autocomplete="name" />
+        <label for="address">Address</label>
+        <input id="address" name="address" autocomplete="street-address" />
+        <button type="submit">Place order</button>
+      </form>
+      <p id="status" role="status"></p>
+    </main>
+  </body>
+</html>

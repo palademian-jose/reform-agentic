@@ -1,0 +1,13 @@
+body { margin: 0; font: 17px/1.5 Georgia, serif; color: #2b2118; background: #f3f6ec; }
+header { display: flex; justify-content: space-between; padding: 20px 32px; background: #2f4a34; }
+header a { color: #f3f6ec; text-decoration: none; }
+header .name { font-size: 22px; }
+main { max-width: 860px; margin: 0 auto; padding: 32px; }
+#products { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 32px; padding: 0; list-style: none; }
+h2 { margin: 0; font-size: 21px; }
+.price { font-size: 19px; }
+button { padding: 10px 18px; border: 0; border-radius: 4px; font: inherit; color: #f3f6ec; background: #2f4a34; cursor: pointer; }
+form { display: grid; gap: 8px; max-width: 380px; }
+input { padding: 10px; border: 1px solid #8c9a83; border-radius: 4px; font: inherit; }
+form button { margin-top: 12px; }
+#status { font-size: 19px; }

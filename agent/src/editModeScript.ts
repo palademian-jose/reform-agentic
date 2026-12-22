@@ -2,7 +2,6 @@ export function renderEditModeScript(agentBaseUrl: string) {
   return `(() => {
   if (window.__REFORM_EDIT_MODE__) return;
   const AGENT_BASE_URL = ${JSON.stringify(agentBaseUrl)};
-  const WS_URL = AGENT_BASE_URL.replace(/^http/, 'ws');
   const STORAGE_KEY = '__REFORM_EDIT_MODE_STATE__';
 
   function loadPersistedState() {
@@ -29,7 +28,7 @@ export function renderEditModeScript(agentBaseUrl: string) {
     pendingApplyProposalId: typeof persistedState?.pendingApplyProposalId === 'string' ? persistedState.pendingApplyProposalId : null,
   };
 
-  let editSocket = null;
+  let editEvents = null;
 
   function persistState() {
     try {
@@ -916,15 +915,13 @@ export function renderEditModeScript(agentBaseUrl: string) {
     container.appendChild(errDiv);
   }
 
-  // --- WebSocket ---
-  function setupWebSocket() {
-    if (editSocket && (editSocket.readyState === WebSocket.CONNECTING || editSocket.readyState === WebSocket.OPEN)) {
-      return;
-    }
+  // --- Live events ---
+  function openEvents() {
+    if (editEvents) return;
 
-    editSocket = new WebSocket(WS_URL);
+    editEvents = new EventSource(AGENT_BASE_URL + '/events');
 
-    editSocket.addEventListener("message", (event) => {
+    editEvents.addEventListener("message", (event) => {
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
 
@@ -934,7 +931,7 @@ export function renderEditModeScript(agentBaseUrl: string) {
       }
 
       if (message.type === "edit_complete") {
-        closeWebSocket();
+        closeEvents();
         if (progressTimer) { clearTimeout(progressTimer); progressTimer = null; }
         const proposal = message.payload.proposal;
         editState.proposal = proposal;
@@ -952,22 +949,18 @@ export function renderEditModeScript(agentBaseUrl: string) {
       }
 
       if (message.type === "edit_error") {
-        closeWebSocket();
+        closeEvents();
         showProgressError(message.payload.error);
         editState.locked = false;
       }
     });
-
-    editSocket.addEventListener("error", () => {
-      // WebSocket failed - progress won't update but the HTTP response may still work
-    });
   }
 
-  function closeWebSocket() {
+  function closeEvents() {
     if (progressTimer) { clearTimeout(progressTimer); progressTimer = null; }
-    if (editSocket) {
-      editSocket.close();
-      editSocket = null;
+    if (editEvents) {
+      editEvents.close();
+      editEvents = null;
     }
   }
 
@@ -1318,7 +1311,7 @@ export function renderEditModeScript(agentBaseUrl: string) {
   function hidePopup() {
     endPopupDrag();
     popup.classList.remove('visible');
-    closeWebSocket();
+    closeEvents();
     if (progressTimer) { clearTimeout(progressTimer); progressTimer = null; }
     progressSteps.length = 0;
     editState.locked = false;
@@ -1338,7 +1331,7 @@ export function renderEditModeScript(agentBaseUrl: string) {
     // Show initial progress UI
     addProgressStep('resolving', 'Finding source file for selected element...');
     showProgressUI();
-    setupWebSocket();
+    openEvents();
 
     try {
       const desc = getElementDescriptor(el);
@@ -1355,14 +1348,14 @@ export function renderEditModeScript(agentBaseUrl: string) {
       });
       const data = await res.json();
       if (!data.ok) {
-        closeWebSocket();
+        closeEvents();
         showProgressError(data.message || 'Unknown error');
         editState.locked = false;
         highlightElement(el);
       }
-      // If data.ok, progress updates will come via WebSocket
+      // If data.ok, progress updates will come via /events
     } catch (err) {
-      closeWebSocket();
+      closeEvents();
       showProgressError(err.message);
       editState.locked = false;
       highlightElement(el);
@@ -1607,7 +1600,7 @@ export function renderEditModeScript(agentBaseUrl: string) {
     },
     destroy() {
       this.disable();
-      closeWebSocket();
+      closeEvents();
       clearPendingRefresh();
       window.removeEventListener("pointermove", movePopupDrag);
       window.removeEventListener("pointerup", endPopupDrag);

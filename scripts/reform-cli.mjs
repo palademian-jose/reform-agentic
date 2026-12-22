@@ -1,23 +1,43 @@
 #!/usr/bin/env node
 
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const reformRoot = path.resolve(__dirname, "..");
-const targetDir = process.cwd();
+let targetDir = process.cwd();
+
+const help = `Usage: reform [options]        test the web project in this folder
+       reform demo             try Reform on a small shop with two planted bugs
+
+  --goal "..."        what should work, in plain words
+  --test <name>       start with a saved test from tests/<name>.json
+  --url <address>     use an app that is already running, or the address yours starts on
+  --cmd "..."         how to start your app, if it isn't "npm run dev"
+  --offline           with demo: use scripted replies, so no key is needed
+  --watch             show the test browser while it works
+  --overlay           also put Reform's panel inside your app's pages
+  --no-approval       apply fixes without asking first
+  --no-open           don't open Reform in your browser
+  --agent-port <n>    default 8787
+  --proxy-port <n>    default 5190, used by --overlay
+`;
 
 function parseArgs(argv) {
   const options = {
     url: "",
     cmd: "",
     test: "",
-    goal: "Verify the primary user flow in the target app",
+    goal: "",
+    demo: false,
+    offline: false,
+    watch: false,
+    overlay: false,
     noApproval: false,
-    noBrowser: false,
     noOpen: false,
     agentPort: 8787,
     proxyPort: 5190,
@@ -68,14 +88,28 @@ function parseArgs(argv) {
       continue;
     }
 
-    if (token === "--no-browser") {
-      options.noBrowser = true;
+    // --no-browser is the older name.
+    if (token === "--no-open" || token === "--no-browser") {
+      options.noOpen = true;
       continue;
     }
 
-    if (token === "--no-open") {
-      options.noOpen = true;
+    if (token === "demo" && index === 0) {
+      options.demo = true;
+      continue;
     }
+
+    if (token === "--offline" || token === "--watch" || token === "--overlay") {
+      options[token.slice(2)] = true;
+      continue;
+    }
+
+    if (token === "--help" || token === "-h") {
+      console.log(help);
+      process.exit(0);
+    }
+
+    throw new Error(`Reform doesn't know "${token}". Run reform --help to see what it takes.`);
   }
 
   return options;
@@ -84,7 +118,7 @@ function parseArgs(argv) {
 function readPackageJson(projectRoot) {
   const packageJsonPath = path.join(projectRoot, "package.json");
   if (!existsSync(packageJsonPath)) {
-    throw new Error(`No package.json found in ${projectRoot}`);
+    throw new Error(`There is no package.json in ${projectRoot}. Run reform in your project's folder.`);
   }
 
   return JSON.parse(readFileSync(packageJsonPath, "utf8"));
@@ -227,89 +261,72 @@ async function writeLaunchConfig(config) {
   await writeFile(path.join(runtimePath, "launch-config.json"), `${JSON.stringify(config, null, 2)}\n`, "utf8");
 }
 
-async function findTestDefinitions(projectRoot) {
-  const testsDir = path.join(projectRoot, "tests");
-
-  if (!existsSync(testsDir)) {
-    return [];
-  }
-
-  const entries = await readdir(testsDir, { withFileTypes: true });
-  return entries
-    .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
-    .map((entry) => ({
-      id: entry.name.replace(/\.json$/, ""),
-      filePath: path.join(testsDir, entry.name),
-    }))
-    .sort((left, right) => left.id.localeCompare(right.id));
-}
-
-async function loadSelectedTest(projectRoot, selectedTestId) {
-  const definitions = await findTestDefinitions(projectRoot);
-
-  if (definitions.length === 0) {
+/** The saved test to start with. Without --test or --goal there is none, and the page asks. */
+async function loadSelectedTest(selectedTestId) {
+  if (!selectedTestId) {
     return null;
   }
-
-  const chosen =
-    definitions.find((entry) => entry.id === selectedTestId) ??
-    definitions.find((entry) => entry.filePath === selectedTestId) ??
-    definitions[0];
-
-  if (selectedTestId && chosen.id !== selectedTestId && chosen.filePath !== selectedTestId) {
-    const available = definitions.map((entry) => entry.id).join(", ");
-    throw new Error(`Unknown test "${selectedTestId}". Available tests: ${available}`);
+  const { listFlows } = await import("../agent/src/savedFlows.ts");
+  const flows = await listFlows(targetDir);
+  const chosen = flows.find((flow) => flow.id === selectedTestId.replace(/\.json$/, ""));
+  if (!chosen) {
+    const known = flows.map((flow) => flow.id).join(", ") || "none";
+    throw new Error(`There is no saved test called "${selectedTestId}". Saved tests: ${known}`);
   }
-
-  const raw = await readFile(chosen.filePath, "utf8");
-  const parsed = JSON.parse(raw);
-
-  if (!Array.isArray(parsed.browserActions) || parsed.browserActions.length === 0) {
-    throw new Error(`Test definition ${chosen.filePath} must include a non-empty browserActions array.`);
-  }
-
-  if (!Array.isArray(parsed.regressionChecks)) {
-    throw new Error(`Test definition ${chosen.filePath} must include a regressionChecks array.`);
-  }
-
-  return {
-    id: chosen.id,
-    filePath: chosen.filePath,
-    goal: typeof parsed.goal === "string" && parsed.goal.trim().length > 0 ? parsed.goal : null,
-    browserActions: parsed.browserActions,
-    regressionChecks: parsed.regressionChecks,
-  };
+  return chosen;
 }
 
-async function buildTargetConfig(options, packageJson) {
-  const framework = detectFramework(packageJson);
-  const appUrl = options.url || framework.url;
-  const selectedTest = await loadSelectedTest(targetDir, options.test);
-  const goal = selectedTest?.goal ?? options.goal;
+async function buildTargetConfig(options, appUrl) {
+  const { defaultModelFor, detectProvider } = await import("../agent/src/models.ts");
+  const provider = options.offline ? "scripted" : detectProvider();
+  const test = await loadSelectedTest(options.test);
 
   return {
-    goal,
+    goal: test?.goal ?? options.goal,
     projectRoot: targetDir,
     appUrl,
     requireApproval: !options.noApproval,
     autoRetestLocal: true,
     maxRetries: 3,
-    llmProvider: process.env.REFORM_LLM_PROVIDER || "openrouter",
-    llmFallbackProvider: "zai",
-    model: process.env.REFORM_LLM_MODEL || process.env.REFORM_OPENROUTER_MODEL || "x-ai/grok-4.20-beta",
+    llmProvider: provider,
+    model: defaultModelFor(provider),
     visualPlayback: {
-      headless: false,
-      showCursor: true,
+      headless: !options.watch,
+      showCursor: options.watch,
       moveDurationMs: 350,
       actionDelayMs: 120,
     },
-    browserActions:
-      selectedTest?.browserActions ?? [
-        { kind: "goto", target: "/" },
-        { kind: "click", target: "button" },
-      ],
-    regressionChecks: selectedTest?.regressionChecks ?? [{ path: "/" }],
+    browserActions: test?.browserActions ?? [],
+    regressionChecks: test?.regressionChecks ?? [],
   };
+}
+
+/** Copies the demo shop, so that Reform's fixes don't change the original. */
+async function prepareDemo() {
+  const copy = await mkdtemp(path.join(os.tmpdir(), "reform-tea-shop-"));
+  await cp(path.join(reformRoot, "demo/tea-shop"), copy, { recursive: true });
+  return copy;
+}
+
+function openInBrowser(url) {
+  const [command, args] =
+    process.platform === "darwin"
+      ? ["open", [url]]
+      : process.platform === "win32"
+        ? ["cmd", ["/c", "start", "", url]]
+        : ["xdg-open", [url]];
+  const child = spawn(command, args, { stdio: "ignore", detached: true });
+  child.on("error", () => console.log(`Open ${url} in your browser.`));
+  child.unref();
+}
+
+async function isAnswering(url) {
+  try {
+    await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(3000) });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function spawnManaged(command, args, options = {}) {
@@ -319,79 +336,78 @@ function spawnManaged(command, args, options = {}) {
     stdio: ["ignore", "pipe", "pipe"],
   });
   prefixStream(child, options.label);
+  child.on("error", (error) => console.error(`[${options.label}] ${error.message}`));
   return child;
 }
 
-async function waitForUrl(url, timeoutMs = 45000) {
+/** Waits until something answers, whatever the status, or until the process behind it ends. */
+async function waitForUrl(url, child, timeoutMs = 60000) {
   const startedAt = Date.now();
-
   while (Date.now() - startedAt < timeoutMs) {
-    try {
-      const response = await fetch(url, { redirect: "follow" });
-      if (response.ok) {
-        return;
-      }
-    } catch {
-      // Keep retrying until timeout.
+    if (await isAnswering(url)) return;
+    if (child && child.exitCode !== null) {
+      throw new Error("It stopped before it was ready. Its own messages are above.");
     }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error(`Nothing answered at ${url} within a minute.`);
+}
 
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+/** Finds what to start and where it will answer. No command means the app already runs. */
+async function planTargetApp(options) {
+  if (options.url && !options.cmd && (await isAnswering(options.url))) {
+    return { appUrl: new URL(options.url).origin, command: null };
   }
 
-  throw new Error(`Timed out waiting for ${url}`);
+  const packageJson = readPackageJson(targetDir);
+  const framework = detectFramework(packageJson);
+  const wantedUrl = new URL(options.url || framework.url);
+  const wantedPort = Number(wantedUrl.port) || 3000;
+  if (options.cmd) {
+    // A command of the user's own may not listen to PORT, so its address is what they gave.
+    const command = process.platform === "win32" ? "cmd" : "bash";
+    return {
+      appUrl: wantedUrl.origin,
+      command: { command, args: [process.platform === "win32" ? "/c" : "-lc", options.cmd] },
+      port: wantedPort,
+    };
+  }
+
+  const port = findFreePort(wantedPort);
+  return {
+    appUrl: `http://127.0.0.1:${port}`,
+    command: detectDevCommand(targetDir, packageJson, detectPackageManager(targetDir), framework.name, port),
+    port,
+  };
 }
 
 async function main() {
-  const options = parseArgs(process.argv.slice(2));
-  const packageJson = readPackageJson(targetDir);
-  const packageManager = detectPackageManager(targetDir);
-  const framework = detectFramework(packageJson);
-  const initialTargetPort = findFreePort(
-    new URL(options.url || framework.url).port
-      ? Number(new URL(options.url || framework.url).port)
-      : 3000,
-  );
-  const defaultDevCommand = detectDevCommand(
-    targetDir,
-    packageJson,
-    packageManager,
-    framework.name,
-    initialTargetPort,
-  );
-  const targetConfig = await buildTargetConfig(options, packageJson);
-
-  await writeLaunchConfig(targetConfig);
-
-  const targetCommand = options.cmd
-    ? { command: "bash", args: ["-lc", options.cmd] }
-    : defaultDevCommand;
-
-  const targetPort = initialTargetPort;
-  const agentPort = findFreePort(options.agentPort);
-  const proxyPort = findFreePort(options.proxyPort);
-
-  targetConfig.appUrl = `http://127.0.0.1:${targetPort}`;
-  await writeLaunchConfig(targetConfig);
-
-  const agentUrl = `http://127.0.0.1:${agentPort}`;
-  const overlayUrl = `${agentUrl}/overlay.js`;
-  const proxyUrl = `http://127.0.0.1:${proxyPort}`;
-
-  console.log(`Starting Reform for ${targetDir}`);
-  console.log(`Target app: ${targetConfig.appUrl}`);
-  console.log(`Agent API: ${agentUrl}`);
-  console.log(`Proxy URL: ${proxyUrl}`);
-  console.log(`Overlay script: ${overlayUrl}`);
-  if (options.noBrowser) {
-    console.log("Proxy mode enabled without auto-open. Open this URL in your browser:");
-    console.log(`  ${proxyUrl}`);
-  } else {
-    console.log("Opening proxy URL with overlay injection...");
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (major < 22 || (major === 22 && minor < 18)) {
+    throw new Error(`Reform needs Node 22.18 or newer. This is ${process.versions.node}.`);
   }
-  console.log("Press Ctrl+C to stop all services.");
+
+  const options = parseArgs(process.argv.slice(2));
+  const envFile = path.join(reformRoot, ".env");
+  if (existsSync(envFile)) {
+    process.loadEnvFile(envFile);
+  }
+  if (options.demo) {
+    targetDir = await prepareDemo();
+  } else if (options.offline) {
+    throw new Error("--offline only works with the demo: reform demo --offline");
+  }
+
+  const target = await planTargetApp(options);
+  await writeLaunchConfig(await buildTargetConfig(options, target.appUrl));
+
+  const agentPort = findFreePort(options.agentPort);
+  const proxyPort = options.overlay ? findFreePort(options.proxyPort) : null;
+  const agentUrl = `http://127.0.0.1:${agentPort}`;
+  const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+  const overlayUrl = `${agentUrl}/overlay.js`;
 
   const children = [];
-
   const cleanup = () => {
     for (const child of children) {
       if (!child.killed) {
@@ -399,79 +415,69 @@ async function main() {
       }
     }
   };
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.on(signal, () => {
+      cleanup();
+      process.exit(0);
+    });
+  }
+  process.on("exit", cleanup);
 
-  process.on("SIGINT", () => {
-    cleanup();
-    process.exit(0);
-  });
-  process.on("SIGTERM", () => {
-    cleanup();
-    process.exit(0);
-  });
-
-  children.push(
-    spawnManaged(targetCommand.command, targetCommand.args, {
+  let app = null;
+  if (target.command) {
+    app = spawnManaged(target.command.command, target.command.args, {
       cwd: targetDir,
-      env: {
-        ...process.env,
-        PORT: String(targetPort),
-      },
+      // BROWSER=none keeps create-react-app from opening a tab of its own.
+      env: { ...process.env, PORT: String(target.port), BROWSER: "none" },
       label: "app",
-    }),
-  );
+    });
+    children.push(app);
+  }
 
-  children.push(
-    spawnManaged("npm", ["run", "--workspace", "@reform/agent", "server"], {
-      cwd: reformRoot,
-      env: {
-        ...process.env,
-        REFORM_AGENT_PORT: String(agentPort),
-        REFORM_APP_URL: targetConfig.appUrl,
-      },
-      label: "agent",
-    }),
-  );
+  const agent = spawnManaged(process.execPath, [path.join(reformRoot, "agent/src/server.ts")], {
+    cwd: reformRoot,
+    env: {
+      ...process.env,
+      REFORM_AGENT_PORT: String(agentPort),
+      REFORM_ALLOWED_ORIGINS: options.overlay ? proxyUrl : "",
+    },
+    label: "agent",
+  });
+  children.push(agent);
 
-  children.push(
-    spawnManaged(
-      process.execPath,
-      [
-        path.join(reformRoot, "scripts/proxy-server.mjs"),
-        "--port",
-        String(proxyPort),
-        "--target-origin",
-        targetConfig.appUrl,
-        "--overlay-url",
-        overlayUrl,
-      ],
-      {
-        cwd: reformRoot,
-        env: {
-          ...process.env,
-        },
-        label: "proxy",
-      },
-    ),
-  );
-
-  if (!options.noBrowser && !options.noOpen) {
-    await waitForUrl(targetConfig.appUrl);
-    await waitForUrl(overlayUrl);
-    await waitForUrl(proxyUrl);
-
+  if (options.overlay) {
     children.push(
       spawnManaged(
-        "xdg-open",
-        [proxyUrl],
-        {
-          cwd: reformRoot,
-          env: {
-            ...process.env,
-          },
-          label: "open",
-        },
+        process.execPath,
+        [
+          path.join(reformRoot, "scripts/proxy-server.mjs"),
+          "--port",
+          String(proxyPort),
+          "--target-origin",
+          target.appUrl,
+          "--overlay-url",
+          overlayUrl,
+        ],
+        { cwd: reformRoot, env: process.env, label: "proxy" },
       ),
     );
+  }
+
+  await waitForUrl(target.appUrl, app);
+  await waitForUrl(`${agentUrl}/health`, agent);
+
+  console.log(`
+Reform is ready: ${agentUrl}
+  Testing        ${target.appUrl}
+  Project        ${targetDir}${options.overlay ? `\n  With overlay   ${proxyUrl}` : ""}
+Press Ctrl+C to stop.
+`);
+
+  if (options.goal || options.test) {
+    await fetch(`${agentUrl}/run`, { method: "POST" });
+  }
+  if (!options.noOpen) {
+    openInBrowser(agentUrl);
   }
 
   await new Promise(() => {});

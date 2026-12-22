@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Reform</title>
+    <link rel="preload" href="/archivo.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/app.js" type="module"></script>
+  </head>
+  <body>
+    <header class="bar">
+      <p class="wordmark">Reform</p>
+      <dl class="setup">
+        <div>
+          <dt>Testing</dt>
+          <dd><a id="app-link" target="_blank" rel="noreferrer"></a></dd>
+        </div>
+        <div>
+          <dt>Models</dt>
+          <dd id="models"></dd>
+        </div>
+      </dl>
+    </header>
+
+    <main>
+      <form class="goal" id="goal-form">
+        <label for="goal">What should work?</label>
+        <textarea id="goal" rows="2" required placeholder="Add a tea to the cart and see 1 item in it"></textarea>
+        <div class="goal-actions">
+          <button type="submit" class="primary" id="start">Test it</button>
+          <button type="button" id="stop" hidden>Stop</button>
+          <p class="notice" id="notice" role="alert"></p>
+        </div>
+        <div class="flows" id="flows" hidden>
+          <h2>Or run a saved test</h2>
+          <ul id="flow-list"></ul>
+        </div>
+      </form>
+
+      <section class="run" id="run" hidden aria-label="Test run">
+        <ol class="seam" id="seam"></ol>
+
+        <div class="work">
+          <figure class="view">
+            <div class="view-frame"><img id="shot" alt="" hidden /><p id="no-shot">The app's picture shows up here.</p></div>
+            <figcaption>
+              <span id="shot-caption"></span>
+              <span class="switch" id="switch" hidden>
+                <button type="button" id="show-before" aria-pressed="false">Before</button>
+                <button type="button" id="show-after" aria-pressed="true">After</button>
+              </span>
+            </figcaption>
+          </figure>
+
+          <div class="matter">
+            <div aria-live="polite">
+              <h1 id="title"></h1>
+              <p id="detail"></p>
+            </div>
+
+            <div id="fix" hidden>
+              <p class="cause" id="cause"></p>
+              <h2>The fix</h2>
+              <p id="rationale"></p>
+              <div id="diffs"></div>
+              <p class="byline" id="byline"></p>
+              <div id="decision" hidden>
+                <button type="button" class="primary" id="approve">Apply fix</button>
+                <button type="button" id="reject">Turn down</button>
+                <form id="note-form">
+                  <label for="note">Want it done another way?</label>
+                  <div class="note-row">
+                    <input id="note" autocomplete="off" required placeholder="Keep the change inside addToCart" />
+                    <button type="submit">Ask again</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+
+            <ul class="checks" id="checks" hidden></ul>
+            <button type="button" id="undo" hidden>Undo the fix</button>
+
+            <details id="evidence" hidden>
+              <summary>What the browser saw</summary>
+              <ul id="evidence-list"></ul>
+            </details>
+          </div>
+        </div>
+
+        <details class="log">
+          <summary>Full log</summary>
+          <ol id="log"></ol>
+        </details>
+      </section>
+    </main>
+  </body>
+</html>

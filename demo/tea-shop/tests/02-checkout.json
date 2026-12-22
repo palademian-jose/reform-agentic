@@ -1,0 +1,14 @@
+{
+  "goal": "Place an order at checkout and see that it went through",
+  "browserActions": [
+    { "kind": "goto", "target": "/checkout" },
+    { "kind": "fill", "target": "label:Name", "value": "May Thu" },
+    { "kind": "fill", "target": "label:Address", "value": "12 Paholyothin Road, Bangkok" },
+    { "kind": "click", "target": "role:button:Place order" },
+    { "kind": "wait_for_text", "target": "text:Order placed" }
+  ],
+  "regressionChecks": [
+    { "path": "/", "expectText": "Smoked Assam" },
+    { "path": "/checkout", "expectText": "Delivery details" }
+  ]
+}

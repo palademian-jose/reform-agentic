@@ -1,0 +1,147 @@
+{
+  "about": "Canned replies for Reform's offline demo. No model wrote or reads these while the demo runs.",
+  "flows": [
+    {
+      "goalWords": [
+        "cart"
+      ],
+      "plan": {
+        "actions": [
+          {
+            "kind": "goto",
+            "target": "/"
+          },
+          {
+            "kind": "click",
+            "target": "role:button:Add Jasmine pearl"
+          },
+          {
+            "kind": "wait_for_text",
+            "target": "text:Cart: 1 item"
+          }
+        ],
+        "regression_checks": [
+          {
+            "path": "/",
+            "expectText": "Smoked Assam"
+          },
+          {
+            "path": "/checkout",
+            "expectText": "Delivery details"
+          }
+        ]
+      },
+      "fixes": [
+        {
+          "root_cause": "The first time a tea is added it isn't in the cart yet, so the search for its line finds nothing. The code then tries to raise the quantity of nothing, and the click ends in an error.",
+          "rationale": "Start a new line when the tea isn't in the cart, and only raise the quantity when it is.",
+          "confidence": 0.96,
+          "target_files": [
+            "public/shop.js"
+          ],
+          "regression_checks": [
+            {
+              "path": "/",
+              "expectText": "Mountain oolong"
+            }
+          ],
+          "patches": [
+            {
+              "file_path": "public/shop.js",
+              "before": "  line.quantity += 1;\n",
+              "after": "  if (line) {\n    line.quantity += 1;\n  } else {\n    cart.push({ id: product.id, quantity: 1 });\n  }\n",
+              "reason": "Handle a tea that isn't in the cart yet"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "goalWords": [
+        "order"
+      ],
+      "plan": {
+        "actions": [
+          {
+            "kind": "goto",
+            "target": "/checkout"
+          },
+          {
+            "kind": "fill",
+            "target": "label:Name",
+            "value": "May Thu"
+          },
+          {
+            "kind": "fill",
+            "target": "label:Address",
+            "value": "12 Paholyothin Road, Bangkok"
+          },
+          {
+            "kind": "click",
+            "target": "role:button:Place order"
+          },
+          {
+            "kind": "wait_for_text",
+            "target": "text:Order placed"
+          }
+        ],
+        "regression_checks": [
+          {
+            "path": "/",
+            "expectText": "Smoked Assam"
+          },
+          {
+            "path": "/checkout",
+            "expectText": "Delivery details"
+          }
+        ]
+      },
+      "fixes": [
+        {
+          "root_cause": "The checkout page sends the order to /api/order, which the server answers with 404, so the order never goes through.",
+          "rationale": "Send the order to the checkout address instead.",
+          "confidence": 0.55,
+          "target_files": [
+            "public/checkout.js"
+          ],
+          "regression_checks": [
+            {
+              "path": "/checkout",
+              "expectText": "Place order"
+            }
+          ],
+          "patches": [
+            {
+              "file_path": "public/checkout.js",
+              "before": "fetch(\"/api/order\", {",
+              "after": "fetch(\"/api/checkout\", {",
+              "reason": "Use another address for the order"
+            }
+          ]
+        },
+        {
+          "root_cause": "The checkout page sends the order to /api/order, but the server only takes orders at /api/orders. The missing letter means every order gets a 404.",
+          "rationale": "server.mjs has one route that takes orders, /api/orders, so the page should use it.",
+          "confidence": 0.97,
+          "target_files": [
+            "public/checkout.js"
+          ],
+          "regression_checks": [
+            {
+              "path": "/checkout",
+              "expectText": "Place order"
+            }
+          ],
+          "patches": [
+            {
+              "file_path": "public/checkout.js",
+              "before": "fetch(\"/api/order\", {",
+              "after": "fetch(\"/api/orders\", {",
+              "reason": "Match the route in server.mjs"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

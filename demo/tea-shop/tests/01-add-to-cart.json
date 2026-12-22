@@ -1,0 +1,12 @@
+{
+  "goal": "Add Jasmine pearl to the cart and see 1 item in it",
+  "browserActions": [
+    { "kind": "goto", "target": "/" },
+    { "kind": "click", "target": "role:button:Add Jasmine pearl" },
+    { "kind": "wait_for_text", "target": "text:Cart: 1 item" }
+  ],
+  "regressionChecks": [
+    { "path": "/", "expectText": "Smoked Assam" },
+    { "path": "/checkout", "expectText": "Delivery details" }
+  ]
+}

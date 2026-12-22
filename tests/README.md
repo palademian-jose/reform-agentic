@@ -6,7 +6,7 @@ Each `*.json` file can define:
 
 - `goal`: optional run goal override
 - `browserActions`: required ordered browser flow
-- `regressionChecks`: required semantic checks to run after the primary flow
+- `regressionChecks`: pages that must still work after a fix, each with a path and a text to look for
 
 Example:
 
@@ -26,7 +26,7 @@ Example:
 }
 ```
 
-When you launch `reform` from a project directory, the CLI will:
-
-- load the first `tests/*.json` definition by default
-- use `--test <id>` to select a specific file by name without the `.json` suffix
+When you launch `reform` from a project directory, its page lists these tests by
+their goal, and a click runs one. `reform --test <id>` starts with one straight
+away. The id is the file name without `.json`. Other JSON files in the folder
+are left out.

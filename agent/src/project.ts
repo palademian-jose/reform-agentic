@@ -1,11 +1,40 @@
-import { readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { readFile, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { EvidenceSummary, FrameworkInfo, ProposedFilePatch, RunConfig } from "@reform/shared";
-import { createUnifiedDiff } from "./diff";
-import { detectFramework } from "./frameworkDetection";
+import { createUnifiedDiff, replaceFirst } from "./diff.ts";
+import { detectFramework } from "./frameworkDetection.ts";
 
-const allowedExtensions = new Set([".ts", ".tsx", ".js", ".jsx", ".json", ".html", ".css"]);
-const ignoredDirs = new Set(["node_modules", "dist", ".git", ".next", "coverage"]);
+const allowedExtensions = new Set([
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".vue",
+  ".svelte",
+  ".astro",
+  ".json",
+  ".html",
+  ".css",
+]);
+const ignoredDirs = new Set([
+  "node_modules",
+  "dist",
+  "build",
+  "out",
+  "coverage",
+  ".git",
+  ".next",
+  ".nuxt",
+  ".svelte-kit",
+  ".turbo",
+  ".vercel",
+]);
+const ignoredFiles = new Set(["package-lock.json", "npm-shrinkwrap.json", "reform.script.json"]);
+const maxFileChars = 20_000;
+const maxTotalChars = 120_000;
 const codeExtensions = [".tsx", ".ts", ".jsx", ".js"];
 
 async function walk(dir: string, results: string[]) {
@@ -23,7 +52,7 @@ async function walk(dir: string, results: string[]) {
       continue;
     }
 
-    if (allowedExtensions.has(path.extname(entry.name))) {
+    if (allowedExtensions.has(path.extname(entry.name)) && !ignoredFiles.has(entry.name)) {
       results.push(fullPath);
     }
   }
@@ -405,11 +434,18 @@ function scoreFile(filePath: string, content: string, config: RunConfig, evidenc
   const haystack = `${filePath}\n${content}`.toLowerCase();
   const terms = [
     ...config.goal.toLowerCase().split(/\W+/),
+    ...config.browserActions.map((action) => action.target).join(" ").toLowerCase().split(/\W+/),
+    ...evidence.networkFailures.join(" ").toLowerCase().split(/\W+/),
     ...evidence.consoleErrors.join(" ").toLowerCase().split(/\W+/),
     ...evidence.domNotes.join(" ").toLowerCase().split(/\W+/),
   ].filter((term) => term.length > 2);
 
-  return terms.reduce((total, term) => total + (haystack.includes(term) ? 1 : 0), 0);
+  const matches = terms.reduce((total, term) => total + (haystack.includes(term) ? 1 : 0), 0);
+  // A file named in an error's stack or in a failed request is the best lead there is.
+  const isNamed = [...evidence.consoleErrors, ...evidence.networkFailures].some((entry) =>
+    entry.includes(`/${path.basename(filePath)}`),
+  );
+  return matches + (isNamed ? 50 : 0);
 }
 
 export async function collectCandidateFiles(config: RunConfig, evidence: EvidenceSummary) {
@@ -430,82 +466,114 @@ export async function collectCandidateFiles(config: RunConfig, evidence: Evidenc
         absolutePath,
         relativePath: path.relative(config.projectRoot, absolutePath),
         content,
-        score: scoreFile(absolutePath, content, config, evidence),
+        score: scoreFile(path.relative(config.projectRoot, absolutePath), content, config, evidence),
       };
     }),
   );
 
+  let remaining = maxTotalChars;
   return hydrated
     .sort((a, b) => b.score - a.score)
     .slice(0, 12)
-    .map((file) => ({
-      path: file.relativePath,
-      content: extractRelevantExcerpt(file.content, excerptNeedles, 4000),
-    }));
+    .flatMap((file) => {
+      const content = extractRelevantExcerpt(file.content, excerptNeedles, Math.min(maxFileChars, remaining));
+      if (!content) return [];
+      remaining -= content.length;
+      return [{ path: file.relativePath, content }];
+    });
 }
 
-export async function applyProposedEdits(
-  config: RunConfig,
-  patches: ProposedFilePatch[],
-): Promise<{ applied: number; skipped: number; patches: ProposedFilePatch[] }> {
-  const applied: ProposedFilePatch[] = [];
-  let skipped = 0;
-
-  for (let i = 0; i < patches.length; i++) {
-    const patch = patches[i];
-    const absolutePath = path.isAbsolute(patch.filePath)
-      ? patch.filePath
-      : path.join(config.projectRoot, patch.filePath);
-    const current = await readFile(absolutePath, "utf8");
-
-    if (!current.includes(patch.before)) {
-      skipped += 1;
-      continue;
-    }
-
-    const next = current.replace(patch.before, patch.after);
-    await writeFile(absolutePath, next, "utf8");
-
-    applied.push({
-      ...patch,
-      diff: createUnifiedDiff(patch.filePath, current, next),
-    });
+/**
+ * Turns a patch's file path into a real path, and refuses one that leaves the
+ * project or touches secrets, installed packages or git's own files.
+ */
+export async function resolvePatchPath(projectRoot: string, filePath: string) {
+  const root = await realpath(projectRoot);
+  let absolutePath: string;
+  try {
+    absolutePath = await realpath(path.resolve(root, filePath));
+  } catch {
+    throw new Error(`${filePath} doesn't exist in the project.`);
   }
 
-  console.log(`Applied ${applied.length} patches, skipped ${skipped} due to mismatches`);
-
-  return { applied: applied.length, skipped, patches: applied };
+  const relative = path.relative(root, absolutePath);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+    throw new Error(`${filePath} is outside the project.`);
+  }
+  const parts = relative.split(path.sep);
+  if (parts.some((part) => part === "node_modules" || part === ".git" || part.startsWith(".env"))) {
+    throw new Error(`${filePath} is a file that Reform never edits.`);
+  }
+  return absolutePath;
 }
 
-export async function previewProposedEdits(
-  config: RunConfig,
-  patches: ProposedFilePatch[],
-): Promise<{ applied: number; skipped: number; patches: ProposedFilePatch[] }> {
-  const preview: ProposedFilePatch[] = [];
-  let skipped = 0;
+export interface FileChange {
+  absolutePath: string;
+  original: string;
+  patched: string;
+}
 
-  for (let i = 0; i < patches.length; i++) {
-    const patch = patches[i];
-    const absolutePath = path.isAbsolute(patch.filePath)
-      ? patch.filePath
-      : path.join(config.projectRoot, patch.filePath);
-    const current = await readFile(absolutePath, "utf8");
+/**
+ * Works out what the patches would do, without writing anything. A patch that
+ * can't be placed exactly once is skipped with the reason.
+ */
+export async function planEdits(projectRoot: string, patches: ProposedFilePatch[]) {
+  const changes = new Map<string, FileChange>();
+  const usable: ProposedFilePatch[] = [];
+  const skipped: string[] = [];
 
-    if (!current.includes(patch.before)) {
-      skipped += 1;
-      continue;
+  for (const patch of patches) {
+    try {
+      const absolutePath = await resolvePatchPath(projectRoot, patch.filePath);
+      const change = changes.get(absolutePath) ?? (await readFileChange(absolutePath));
+      const places = patch.before ? change.patched.split(patch.before).length - 1 : 0;
+      if (places === 0) throw new Error(`The text to replace isn't in ${patch.filePath}.`);
+      if (places > 1) throw new Error(`The text to replace is in ${patch.filePath} ${places} times.`);
+      if (patch.before === patch.after) throw new Error(`The edit to ${patch.filePath} changes nothing.`);
+
+      const next = replaceFirst(change.patched, patch.before, patch.after);
+      usable.push({ ...patch, diff: createUnifiedDiff(patch.filePath, change.patched, next) });
+      changes.set(absolutePath, { ...change, patched: next });
+    } catch (error) {
+      skipped.push(error instanceof Error ? error.message : String(error));
     }
-
-    const next = current.replace(patch.before, patch.after);
-    preview.push({
-      ...patch,
-      diff: createUnifiedDiff(patch.filePath, current, next),
-    });
   }
 
-  console.log(`Previewed ${preview.length} patches, skipped ${skipped} due to mismatches`);
+  return { patches: usable, changes: [...changes.values()], skipped };
+}
 
-  return { applied: preview.length, skipped, patches: preview };
+async function readFileChange(absolutePath: string): Promise<FileChange> {
+  const original = await readFile(absolutePath, "utf8");
+  return { absolutePath, original, patched: original };
+}
+
+/** Writes the changes, unless a file was edited since they were worked out. */
+export async function writeChanges(changes: FileChange[]) {
+  for (const change of changes) {
+    if ((await readFile(change.absolutePath, "utf8")) !== change.original) {
+      throw new Error(`${path.basename(change.absolutePath)} changed while the fix was waiting. Run the test again.`);
+    }
+  }
+  for (const change of changes) {
+    await writeFile(change.absolutePath, change.patched, "utf8");
+  }
+}
+
+/**
+ * Puts the files back as they were. A file that someone edited after Reform
+ * did is left alone, and its name is returned.
+ */
+export async function undoChanges(changes: FileChange[]) {
+  const leftAlone: string[] = [];
+  for (const change of changes) {
+    const current = await readFile(change.absolutePath, "utf8").catch(() => null);
+    if (current === change.patched) {
+      await writeFile(change.absolutePath, change.original, "utf8");
+    } else if (current !== change.original) {
+      leftAlone.push(path.basename(change.absolutePath));
+    }
+  }
+  return leftAlone;
 }
 
 export async function ensureProjectRoot(projectRoot: string) {

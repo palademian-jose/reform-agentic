@@ -1,4 +1,5 @@
 export type RepairStage =
+  | "planning"
   | "observing"
   | "analyzing"
   | "tracing_issue"
@@ -51,7 +52,8 @@ export interface VisualPlaybackConfig {
   actionDelayMs: number;
 }
 
-export type LlmProvider = "openrouter" | "zai" | "openai";
+/** `scripted` replays canned replies for the offline demo. No model is called. */
+export type LlmProvider = "anthropic" | "openrouter" | "zai" | "openai" | "scripted";
 
 export interface RunConfig {
   goal: string;
@@ -61,11 +63,28 @@ export interface RunConfig {
   autoRetestLocal: boolean;
   maxRetries: number;
   llmProvider: LlmProvider;
-  llmFallbackProvider: LlmProvider | null;
+  /** Overrides the model for every job. Empty means the provider's own choice. */
   model: string;
   visualPlayback: VisualPlaybackConfig;
+  /** The steps to run. Empty means Reform plans them from the goal. */
   browserActions: BrowserAction[];
   regressionChecks: RegressionCheck[];
+}
+
+export type StepStatus = "waiting" | "running" | "passed" | "failed";
+
+/** One browser step as it runs, so the page can follow along. */
+export interface FlowStepEvent {
+  pass: "first" | "retest";
+  index: number;
+  status: StepStatus;
+  /** Path of a picture of the app after this step. */
+  shot?: string;
+}
+
+export interface SavedFlow {
+  id: string;
+  goal: string;
 }
 
 export interface GoalRun {
@@ -101,7 +120,13 @@ export interface ProposedFilePatch {
 
 export interface PendingPatch {
   id: string;
+  /** What is broken, in plain words. */
+  rootCause: string;
   rationale: string;
+  /** Which attempt this is, counted from 1. */
+  attempt: number;
+  /** The model that wrote it. */
+  model: string;
   targetFiles: string[];
   confidence: number;
   edits: ProposedFilePatch[];
@@ -115,6 +140,8 @@ export interface ScreenshotSummary {
 export interface RegressionResult {
   path: string;
   passed: boolean;
+  /** The check already failed before Reform changed anything. */
+  failedBefore?: boolean;
   detail: string;
 }
 
@@ -131,12 +158,16 @@ export interface RepairStateSnapshot {
   stage: RepairStage;
   timestamp: string;
   detail: string;
+  /** The steps in plain words, in the order of `config.browserActions`. */
+  stepLabels?: string[];
   primaryFlow?: FlowReplaySnapshot | null;
   evidence: EvidenceSummary;
   patch: PatchSummary;
   screenshots: ScreenshotSummary;
   pendingPatch: PendingPatch | null;
   regressions: RegressionResult[];
+  /** Whether a verified fix is in the project and can still be undone. */
+  canUndo?: boolean;
 }
 
 export interface FrameworkInfo {

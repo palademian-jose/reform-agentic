@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { __test__, resolveElementToFile } from "./elementResolver";
+import { __test__, resolveElementToFile } from "./elementResolver.ts";
 
 test("collectElementSearchTerms includes subtree content beyond the selected node", () => {
   const terms = __test__.collectElementSearchTerms({

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { __test__ } from "./project";
+import { __test__ } from "./project.ts";
 
 test("routeFileToPattern supports dynamic route segments", () => {
   const pattern = __test__.routeFileToPattern("src/routes/artist/[id]/index.tsx");
