@@ -24,9 +24,10 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run typecheck
       - run: npx playwright install --with-deps chromium
+      - run: npm run typecheck
       - run: npm test
+        if: ${{ !cancelled() }}
         env:
           # Without this the tests would quietly use the stand-in if Chromium didn't start.
           REFORM_TEST_BROWSER: chromium
