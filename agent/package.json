@@ -13,7 +13,7 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^1.24.0",
     "@reform/shared": "0.0.1",
-    "playwright": "^1.53.1"
+    "playwright": "^1.63.0"
   },
   "devDependencies": {
     "@types/jsdom": "^30.0.0",
