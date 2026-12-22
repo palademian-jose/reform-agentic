@@ -10,8 +10,8 @@ import type { ModelTask } from "./models.ts";
 export const scriptFileName = "reform.script.json";
 
 interface ScriptedFlow {
-  /** The flow whose goal contains all of these words. */
-  goalWords: string[];
+  /** A pattern that the goals of this flow match. */
+  goalPattern: string;
   plan: unknown;
   /** One reply for each attempt, in order. */
   fixes: unknown[];
@@ -20,8 +20,7 @@ interface ScriptedFlow {
 export async function requestScripted(config: RunConfig, task: ModelTask, user: string) {
   const raw = await readFile(path.join(config.projectRoot, scriptFileName), "utf8");
   const script = JSON.parse(raw) as { flows: ScriptedFlow[] };
-  const goal = config.goal.toLowerCase();
-  const flow = script.flows.find((entry) => entry.goalWords.every((word) => goal.includes(word)));
+  const flow = script.flows.find((entry) => new RegExp(entry.goalPattern, "i").test(config.goal));
 
   if (!flow || task === "edit") {
     throw new Error(

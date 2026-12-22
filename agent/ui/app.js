@@ -21,6 +21,13 @@ let steps = [];
 let running = false;
 let picked = null;
 let newestShot = "";
+/** @type {any} */
+let map = null;
+let mapIsStale = false;
+let mapStart = Date.now();
+let pressId = null;
+/** Which of the two results is on the page: "run" or "map". */
+let view = "run";
 
 async function post(path, body = {}) {
   const response = await fetch(path, {
@@ -129,12 +136,16 @@ function renderShot() {
 
 function render() {
   $("start").disabled = running;
+  $("explore").disabled = running;
   $("stop").hidden = !running;
   for (const button of $("flow-list").querySelectorAll("button")) button.disabled = running;
 
   // Before the first run there is only the goal to show.
   const started = running || Boolean(snapshot?.primaryFlow) || snapshot?.stage === "needs_review";
-  $("run").hidden = !started || !snapshot;
+  $("run").hidden = view !== "run" || !started || !snapshot;
+  // The map stays under a run, so that the next problem is one press away.
+  $("map").hidden = !map;
+  if (map) renderMap();
   if ($("run").hidden) return;
 
   const fixed = snapshot.stage === "verified" && snapshot.canUndo;
@@ -165,6 +176,123 @@ function render() {
   $("evidence-list").replaceChildren(...[...consoleErrors, ...networkFailures].map((entry) => make("li", entry)));
 }
 
+const plural = (count, one, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+const place = ({ name, file, line }) => `${name || "A function without a name"}  ${file}${line ? `:${line}` : ""}`;
+
+/** A page can have several states, so a state is named after the press that leads to it. */
+function screenName(screen) {
+  const twins = map.screens.filter((other) => other.path === screen.path);
+  if (twins[0] === screen) return screen.path;
+  const way = map.actions.find((action) => action.leadsTo === screen.id);
+  return `${screen.path} after "${way?.label ?? "a press"}"`;
+}
+
+function outcome(action) {
+  if (action.status === "waiting") return map.status === "running" ? "Not pressed yet" : "Not pressed";
+  if (action.status === "left") return "Left alone";
+  if (action.problem) return "Goes wrong";
+  if (action.leadsTo && action.leadsTo !== action.screenId) {
+    return `To ${screenName(map.screens.find((screen) => screen.id === action.leadsTo))}`;
+  }
+  return action.effects[0] ?? "Stays here";
+}
+
+function describeStep({ kind, target, label, value }) {
+  const name = label ?? target.replace(/^(role:[^:]*|label|text):/, "");
+  return (
+    { goto: `Open ${name}`, fill: `Type "${value}" in ${name}`, select: `Choose ${value} in ${name}`, hover: `Point at ${name}` }[kind] ??
+    `Press ${name}`
+  );
+}
+
+function renderScreen(screen) {
+  const actions = map.actions.filter((action) => action.screenId === screen.id);
+  const drawn = JSON.stringify([screenName(screen), screen.shot, pressId, map.status, actions.map((action) => [action.label, action.status, outcome(action)])]);
+  let item = document.getElementById(`screen-${screen.id}`);
+  // Redrawn only when it changed, so that the keyboard's place isn't lost.
+  if (item?.dataset.drawn === drawn) return item;
+  item ??= make("li", "", { id: `screen-${screen.id}` });
+  item.dataset.drawn = drawn;
+
+  const head = make("div", "", { class: "screen-head" });
+  if (screen.shot) head.append(make("img", "", { src: `${screen.shot}?at=${mapStart}`, alt: "", loading: "lazy" }));
+  head.append(make("h2", screenName(screen)), make("p", screen.title));
+
+  const list = make("ul", "", { class: "presses" });
+  for (const action of actions) {
+    const state = action.problem ? "broken" : action.status;
+    const button = make("button", "", { type: "button", "aria-pressed": String(action.id === pressId), "data-state": state });
+    button.append(make("span", action.label, { class: "press-label" }), make("span", outcome(action), { class: "press-outcome" }));
+    button.addEventListener("click", () => {
+      pressId = action.id;
+      render();
+      $("press").scrollIntoView?.({ block: "nearest" });
+    });
+    const row = document.createElement("li");
+    row.append(button);
+    list.append(row);
+  }
+  if (actions.length === 0) list.append(make("li", "Nothing to press here."));
+
+  const hadFocus = Array.from(item.querySelectorAll("button")).indexOf(document.activeElement);
+  item.replaceChildren(head, list);
+  item.querySelectorAll("button")[hadFocus]?.focus();
+  return item;
+}
+
+function renderPress() {
+  const action = map.actions.find((entry) => entry.id === pressId);
+  $("press").hidden = !action;
+  if (!action) return;
+  const fill = (id, entries) => $(id).replaceChildren(...entries.map((entry) => make("li", entry)));
+  $("press-title").textContent = action.label;
+  $("press-problem").hidden = !action.problem;
+  $("press-problem").textContent = action.problem ?? "";
+  $("press-fix").hidden = !action.problem;
+  $("press-fix").disabled = running;
+  fill("press-effects", action.reason ? [action.reason] : action.status === "waiting" ? [outcome(action)] : action.effects);
+  fill("press-steps", action.steps.map(describeStep));
+  fill("press-functions", action.functions.map(place));
+  $("press-functions-box").hidden = action.functions.length === 0;
+  fill("press-requests", action.requests);
+  $("press-requests-box").hidden = action.requests.length === 0;
+}
+
+function renderMap() {
+  const problems = new Set(map.actions.map((action) => action.problem).filter(Boolean)).size;
+  const title = {
+    running: "Exploring your app",
+    failed: "Reform couldn't explore the app",
+    stopped: "Stopped before the end",
+    done: problems > 0 ? `${plural(problems, "problem")} found` : "Nothing went wrong",
+  }[map.status];
+  $("map-title").textContent = title;
+  $("map-head").dataset.tone = map.status === "done" ? (problems > 0 ? "broken" : "mended") : map.status === "failed" ? "broken" : "";
+  const facts = `${plural(map.screens.length, "screen")}, ${plural(map.pathCount, "path")}${map.pathCountIsMinimum ? " or more" : ""}, ${map.functionsRun} of ${plural(map.functionsFound, "function")} run.`;
+  $("map-detail").textContent = map.status === "failed" ? map.detail : `${map.detail} ${facts}`;
+  $("map-stale").hidden = !mapIsStale;
+  if (view === "map") document.title = `${title}, Reform`;
+
+  const screens = map.screens.map(renderScreen);
+  const list = $("screens");
+  if (list.childElementCount !== screens.length || screens.some((screen, index) => list.children[index] !== screen)) {
+    list.replaceChildren(...screens);
+  }
+  renderPress();
+  if (map.status === "running") return;
+
+  const labels = new Map(map.actions.map((action) => [action.id, action.label]));
+  $("gaps").replaceChildren(...map.gaps.map((gap) => make("li", gap)));
+  $("paths-title").textContent =
+    map.paths.length < map.pathCount
+      ? `The first ${map.paths.length} of ${map.pathCount}${map.pathCountIsMinimum ? " or more" : ""} paths`
+      : plural(map.pathCount, "path");
+  $("paths").replaceChildren(...map.paths.map((path) => make("li", path.map((id) => labels.get(id)).join(", then "))));
+  $("unused").hidden = map.functionsNotRun.length === 0;
+  $("unused-title").textContent = `${plural(map.functionsNotRun.length, "function")} that no press ran`;
+  $("unused-list").replaceChildren(...map.functionsNotRun.map((entry) => make("li", place(entry))));
+}
+
 function addLogs(entries) {
   $("log").append(...entries.map((entry) => make("li", `${new Date(entry.timestamp).toLocaleTimeString()}  ${entry.message}`)));
 }
@@ -185,8 +313,22 @@ const handlers = {
     $("log").replaceChildren();
     addLogs(payload);
   },
+  map(payload) {
+    if (!map) view = snapshot?.primaryFlow ? view : "map";
+    map = payload;
+  },
+  explore_started() {
+    running = true;
+    view = "map";
+    map = null;
+    mapIsStale = false;
+    mapStart = Date.now();
+    pressId = null;
+    $("screens").replaceChildren();
+  },
   run_started() {
     running = true;
+    view = "run";
     steps = [];
     newestShot = "";
     picked = null;
@@ -194,6 +336,7 @@ const handlers = {
   },
   run_ended() {
     running = false;
+    if (view === "run" && snapshot?.canUndo) mapIsStale = true;
   },
 };
 
@@ -229,6 +372,9 @@ async function setUp() {
         ? plan || health.config.llmProvider
         : `${plan} plans, ${diagnose} finds the cause, ${escalate} takes over if a fix fails`;
 
+  $("allow-changes").checked = health.config.allowChanges;
+  $("start-from-row").hidden = flows.length === 0;
+  $("start-from").append(...flows.map((flow) => make("option", `the saved test "${flow.goal}"`, { value: flow.id })));
   $("flows").hidden = flows.length === 0;
   $("flow-list").replaceChildren(
     ...flows.map((flow) => {
@@ -254,6 +400,24 @@ $("goal").addEventListener("keydown", (event) => {
     event.preventDefault();
     if (!running) $("goal-form").requestSubmit();
   }
+});
+$("explore").addEventListener("click", () =>
+  act(() => post("/explore", { allowChanges: $("allow-changes").checked, startFlowId: $("start-from").value })),
+);
+$("press-fix").addEventListener("click", () => {
+  const action = map.actions.find((entry) => entry.id === pressId);
+  const screen = map.screens.find((entry) => entry.id === action.screenId);
+  const goal = `"${action.label}"${screen ? ` on ${screen.path}` : ""} works without an error`;
+  $("goal").value = goal;
+  const pages = [...new Set(map.screens.map((entry) => entry.path))].slice(0, 5);
+  void act(async () => {
+    await post("/run", {
+      goal,
+      browserActions: [...action.steps, { kind: "no_errors", target: "the page" }],
+      regressionChecks: pages.map((path) => ({ path })),
+    });
+    $("goal-form").scrollIntoView?.();
+  });
 });
 $("stop").addEventListener("click", () => act(() => post("/stop")));
 $("undo").addEventListener("click", () => act(() => post("/undo")));

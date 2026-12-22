@@ -3,11 +3,12 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import type { AgentLogEntry, EditModeProposal, EditModeProgress, ElementDescriptor, FlowStepEvent, PendingPatch, RepairStateSnapshot, RunConfig } from "@reform/shared";
+import type { AgentLogEntry, BrowserAction, EditModeProposal, EditModeProgress, ElementDescriptor, ExploreMap, FlowStepEvent, PendingPatch, RepairStateSnapshot, RunConfig } from "@reform/shared";
 import { defaultRunConfig, normalizeRunConfig } from "./config.ts";
 import { runtimeAssetsDir } from "./browserFlow.ts";
 import { createUnifiedDiff, replaceFirst } from "./diff.ts";
 import { createSession, storeBackup, setSessionProjectRoot, setProposal, getSessionState, applyPatches, rollback as rollbackSession, clearSession } from "./editModeSession.ts";
+import { exploreApp } from "./explorer.ts";
 import { resolveElementToFile } from "./elementResolver.ts";
 import { proposeElementEditWithLlm } from "./llm.ts";
 import { describeModel } from "./models.ts";
@@ -64,6 +65,7 @@ export async function startAgentServer(options: AgentServerOptions) {
   let latestSnapshot: RepairStateSnapshot | null = null;
   let lastLogs: AgentLogEntry[] = [];
   let lastSteps: FlowStepEvent[] = [];
+  let latestMap: ExploreMap | null = null;
   let keptFix: FileChange[] | null = null;
   let pendingApproval:
     | {
@@ -334,6 +336,7 @@ export async function startAgentServer(options: AgentServerOptions) {
       });
       if (latestSnapshot) sendEvent(response, { type: "state", payload: latestSnapshot });
       for (const step of lastSteps) sendEvent(response, { type: "step", payload: step });
+      if (latestMap) sendEvent(response, { type: "map", payload: latestMap });
       if (lastLogs.length > 0) sendEvent(response, { type: "logs", payload: lastLogs });
       if (pendingApproval) sendEvent(response, { type: "approval_requested", payload: pendingApproval.patch });
       eventStreams.add(response);
@@ -530,6 +533,49 @@ export async function startAgentServer(options: AgentServerOptions) {
         });
 
       sendJson(response, 202, { ok: true, message: "Repair run started.", config });
+      return;
+    }
+
+    if (request.method === "POST" && pathname === "/explore") {
+      if (activeRun) {
+        sendJson(response, 409, { ok: false, message: "Reform is busy. Stop what it's doing first." });
+        return;
+      }
+      const body = await readJsonBody<{ allowChanges?: boolean; startFlowId?: string }>(request);
+      let startSteps: BrowserAction[] = [];
+      if (body?.startFlowId) {
+        const flow = (await listFlows(projectRoot)).find((entry) => entry.id === body.startFlowId);
+        if (!flow) {
+          sendJson(response, 404, { ok: false, message: `There is no saved flow called ${body.startFlowId}.` });
+          return;
+        }
+        startSteps = flow.browserActions;
+      }
+
+      const config = { ...baseConfig, allowChanges: body?.allowChanges === true };
+      stopRun = new AbortController();
+      broadcast({ type: "explore_started" });
+      activeRun = exploreApp(
+        config,
+        { startSteps },
+        {
+          onMap: (map) => {
+            latestMap = map;
+            broadcast({ type: "map", payload: map });
+          },
+          launchBrowser: options.launchBrowser,
+          signal: stopRun.signal,
+        },
+      )
+        .then((map) => console.log(`[reform.explore] ${map.detail}`))
+        .catch((error) => console.error(`[reform.explore] ${error instanceof Error ? error.message : error}`))
+        .finally(() => {
+          activeRun = null;
+          stopRun = null;
+          broadcast({ type: "run_ended" });
+        });
+
+      sendJson(response, 202, { ok: true });
       return;
     }
 

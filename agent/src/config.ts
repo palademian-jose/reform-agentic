@@ -23,6 +23,7 @@ export const defaultRunConfig: RunConfig = {
   },
   browserActions: [],
   regressionChecks: [],
+  allowChanges: false,
 };
 
 export function normalizeRunConfig(input?: Partial<RunConfig>): RunConfig {

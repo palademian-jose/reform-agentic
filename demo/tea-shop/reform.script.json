@@ -2,9 +2,7 @@
   "about": "Canned replies for Reform's offline demo. No model wrote or reads these while the demo runs.",
   "flows": [
     {
-      "goalWords": [
-        "cart"
-      ],
+      "goalPattern": "cart|\\badd\\b",
       "plan": {
         "actions": [
           {
@@ -57,9 +55,7 @@
       ]
     },
     {
-      "goalWords": [
-        "order"
-      ],
+      "goalPattern": "order",
       "plan": {
         "actions": [
           {

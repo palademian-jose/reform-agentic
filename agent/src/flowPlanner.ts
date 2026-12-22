@@ -2,7 +2,7 @@ import type { BrowserAction, BrowserActionKind, RegressionCheck, RunConfig } fro
 import { requestModelText } from "./models.ts";
 import { parseJsonObject } from "./llm.ts";
 
-const actionKinds: BrowserActionKind[] = ["goto", "fill", "hover", "click", "wait_for_text", "wait_for_url"];
+const actionKinds: BrowserActionKind[] = ["goto", "fill", "hover", "click", "wait_for_text", "wait_for_url", "select"];
 
 export const planSchema = {
   type: "object",
@@ -48,6 +48,7 @@ export const planSystemPrompt = [
   "- goto: target is a path, such as /",
   "- click, hover: target is a control",
   "- fill: target is a field, value is what to type",
+  "- select: target is a dropdown, value is the option's text",
   "- wait_for_text: target is text:<words> that must appear",
   "- wait_for_url: target is part of the address that must be reached",
   "",

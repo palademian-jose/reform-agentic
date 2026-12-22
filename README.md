@@ -31,6 +31,35 @@ This opens Reform on a small tea shop with two planted bugs. `--offline` uses
 scripted replies, so it needs no key and calls no model. It only knows the
 shop's two saved tests. With a key set, leave `--offline` out and type any goal.
 
+## Explore the whole app
+
+Press **Explore the whole app** on Reform's page, or run `reform --explore`.
+No goal is needed. Reform:
+
+1. opens your app and lists everything a person could press: buttons, links,
+   menus, tabs, dropdowns, forms, and plain elements that act as buttons
+2. presses each one in a clean browser and records where it leads, what it
+   shows, the requests it makes and the functions in your code that it runs
+3. does the same on every screen that this leads to, menus and dialogs included
+4. draws a map with the paths, the problems, the functions that no press ran,
+   and what the map leaves out
+
+Choose a problem on the map and press **Find the cause** to send it through the
+repair loop. The whole map is also saved in `agent/runtime/explore-map.json`.
+
+Requests that could change data are held back at first, so what comes after a
+save or a delete isn't mapped. Tick "Let presses change data", or pass
+`--change-data`, to send them for real. Use a test copy of your app for that.
+A `GET` request always goes out, so an app that deletes on a `GET` isn't safe
+to explore. To explore behind a sign-in, start after a saved test that signs in.
+That test's own requests are sent.
+
+Real apps loop, so the number of literal paths has no end. Reform counts paths
+that don't visit a screen twice, and treats two screens as one when they are the
+same page with the same controls. It stops at 400 presses, 80 screens or 15
+minutes. It doesn't hover, drag, upload files, use the keyboard, look inside
+iframes, or follow links out of the app. Counting functions needs Chromium.
+
 ## Use it on your project
 
 Link the command once, from this repo:
@@ -100,7 +129,7 @@ and OpenAI needs it. You can keep these settings in a `.env` file in this repo.
 
 ## Repo layout
 
-- `agent/src/` runs the loop: `flowPlanner` plans, `browserFlow` tests, `llm` and `models` ask for a fix, `project` edits files, `repairLoop` ties them together and `server` serves the page
+- `agent/src/` runs the loop: `flowPlanner` plans, `browserFlow` tests, `explorer` maps the app, `llm` and `models` ask for a fix, `project` edits files, `repairLoop` ties them together and `server` serves the page
 - `agent/ui/` is Reform's page
 - `agent/test/` holds the tests that run the whole loop
 - `demo/tea-shop/` is the shop with the planted bugs

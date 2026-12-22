@@ -18,12 +18,16 @@ export type BrowserActionKind =
   | "hover"
   | "click"
   | "wait_for_text"
-  | "wait_for_url";
+  | "wait_for_url"
+  | "select"
+  | "no_errors";
 
 export interface BrowserAction {
   kind: BrowserActionKind;
   target: string;
   value?: string;
+  /** What to call the target when its own text is a selector. */
+  label?: string;
 }
 
 export interface FlowReplaySnapshot {
@@ -69,6 +73,8 @@ export interface RunConfig {
   /** The steps to run. Empty means Reform plans them from the goal. */
   browserActions: BrowserAction[];
   regressionChecks: RegressionCheck[];
+  /** Whether exploring may send requests that change the app's data. */
+  allowChanges: boolean;
 }
 
 export type StepStatus = "waiting" | "running" | "passed" | "failed";
@@ -80,6 +86,60 @@ export interface FlowStepEvent {
   status: StepStatus;
   /** Path of a picture of the app after this step. */
   shot?: string;
+}
+
+/** A function in the app's own code. */
+export interface AppFunction {
+  name: string;
+  file: string;
+  /** Known when the function is found in the project's files. */
+  line?: number;
+}
+
+/** One state of the app that Reform has seen: a page and the controls it offers. */
+export interface AppScreen {
+  id: string;
+  path: string;
+  title: string;
+  /** How many presses it takes to get here. */
+  depth: number;
+  shot: string;
+}
+
+/** One thing that a person can press on a screen, and what came of pressing it. */
+export interface AppAction {
+  id: string;
+  screenId: string;
+  label: string;
+  status: "waiting" | "done" | "left";
+  /** Why it was left alone. */
+  reason?: string;
+  /** The screen it ends on. The same as `screenId` when it stays there. */
+  leadsTo?: string;
+  effects: string[];
+  requests: string[];
+  functions: AppFunction[];
+  problem?: string;
+  /** Every step from a clean start up to and including this one. */
+  steps: BrowserAction[];
+}
+
+export interface ExploreMap {
+  status: "running" | "done" | "stopped" | "failed";
+  detail: string;
+  /** Whether requests that change data were sent, or held back. */
+  changedData: boolean;
+  screens: AppScreen[];
+  actions: AppAction[];
+  /** Loop-free ways through the app, as action ids. Long lists are cut. */
+  paths: string[][];
+  pathCount: number;
+  pathCountIsMinimum: boolean;
+  functionsRun: number;
+  functionsFound: number;
+  functionsNotRun: AppFunction[];
+  /** What this map leaves out, in plain words. */
+  gaps: string[];
 }
 
 export interface SavedFlow {

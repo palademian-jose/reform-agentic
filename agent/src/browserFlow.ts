@@ -1,7 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Browser, ConsoleMessage, Locator, Page, Request, Response } from "playwright";
+import type { Browser, Locator, Page } from "playwright";
 import type {
   BrowserAction,
   EvidenceSummary,
@@ -10,6 +10,7 @@ import type {
   RegressionResult,
   RunConfig,
 } from "@reform/shared";
+import { describeRequest, failedRequests, watchPage, type PageWatch } from "./pageWatch.ts";
 
 export const runtimeAssetsDir = fileURLToPath(new URL("../runtime/assets", import.meta.url));
 const stepTimeoutMs = 5000;
@@ -24,7 +25,7 @@ export interface FlowResult {
 type StepListener = (index: number, status: "running" | "passed" | "failed", shot?: string) => void;
 
 /** Finds a control from `role:button:Save`, `label:Email`, `text:Saved` or a CSS selector. */
-function resolveLocator(page: Page, target: string) {
+export function findTargets(page: Page, target: string) {
   let locator: Locator;
   if (target.startsWith("label:")) {
     locator = page.getByLabel(target.slice(6));
@@ -36,8 +37,12 @@ function resolveLocator(page: Page, target: string) {
   } else {
     locator = page.locator(target);
   }
-  // Two "Add to cart" buttons are not a bug, so take the first one a person could use.
-  return locator.filter({ visible: true }).first();
+  return locator.filter({ visible: true });
+}
+
+/** Two "Add to cart" buttons are not a bug, so this takes the first one a person could use. */
+function resolveLocator(page: Page, target: string) {
+  return findTargets(page, target).first();
 }
 
 function sleep(ms: number) {
@@ -51,7 +56,7 @@ async function openPath(page: Page, appUrl: string, target: string) {
 }
 
 export function describeAction(action: BrowserAction) {
-  const name = action.target.replace(/^role:[^:]*:/, "").replace(/^(label|text):/, "");
+  const name = action.label ?? action.target.replace(/^role:[^:]*:/, "").replace(/^(label|text):/, "");
   switch (action.kind) {
     case "goto":
       return `Open ${name}`;
@@ -65,6 +70,10 @@ export function describeAction(action: BrowserAction) {
       return `See "${name}"`;
     case "wait_for_url":
       return `Reach ${name}`;
+    case "select":
+      return `Choose ${action.value} in ${name}`;
+    case "no_errors":
+      return "See no errors";
   }
 }
 
@@ -160,9 +169,16 @@ async function moveMouseToLocator(page: Page, locator: Locator, config: RunConfi
   return point;
 }
 
-async function runAction(page: Page, action: BrowserAction, config: RunConfig) {
+export async function runAction(page: Page, watch: PageWatch, action: BrowserAction, config: RunConfig) {
   if (action.kind === "goto") {
     await openPath(page, config.appUrl, action.target);
+    return;
+  }
+
+  if (action.kind === "no_errors") {
+    await watch.quiet();
+    const errors = [...watch.uncaughtErrors, ...failedRequests(watch.requests).map(describeRequest)];
+    if (errors.length > 0) throw new Error(errors[0].split("\n")[0]);
     return;
   }
 
@@ -184,6 +200,11 @@ async function runAction(page: Page, action: BrowserAction, config: RunConfig) {
   }
   if (action.kind === "fill") {
     await locator.fill(action.value ?? "", { timeout: stepTimeoutMs });
+    return;
+  }
+
+  if (action.kind === "select") {
+    await locator.selectOption(action.value ?? "", { timeout: stepTimeoutMs });
     return;
   }
 
@@ -230,23 +251,7 @@ export async function runFlow(
   onStep: StepListener = () => {},
 ): Promise<FlowResult> {
   const page = await browser.newPage();
-  const consoleErrors: string[] = [];
-  const networkFailures: string[] = [];
-
-  page.on("console", (message: ConsoleMessage) => {
-    if (message.type() === "error") consoleErrors.push(message.text());
-  });
-  page.on("pageerror", (error: Error) => {
-    consoleErrors.push(`Uncaught ${error.stack || `${error.name}: ${error.message}`}`);
-  });
-  page.on("requestfailed", (request: Request) => {
-    networkFailures.push(`${request.method()} ${request.url()} failed: ${request.failure()?.errorText ?? "no answer"}`);
-  });
-  page.on("response", (response: Response) => {
-    if (response.status() >= 400 && !response.url().endsWith("/favicon.ico")) {
-      networkFailures.push(`${response.request().method()} ${response.url()} answered ${response.status()}`);
-    }
-  });
+  const watch = watchPage(page);
 
   let currentActionIndex: number | null = null;
   let failure: string | null = null;
@@ -255,7 +260,7 @@ export async function runFlow(
     currentActionIndex = index;
     onStep(index, "running");
     try {
-      await runAction(page, action, config);
+      await runAction(page, watch, action, config);
     } catch (error) {
       const reason = stripAnsi(error instanceof Error ? error.message : String(error));
       failure = `Step ${index + 1}, "${describeAction(action)}", didn't work. ${reason}`;
@@ -281,8 +286,8 @@ export async function runFlow(
       failureReason: failure,
     }),
     evidence: {
-      consoleErrors,
-      networkFailures,
+      consoleErrors: [...watch.uncaughtErrors, ...watch.consoleErrors],
+      networkFailures: failedRequests(watch.requests).map(describeRequest),
       domNotes: [
         `Current URL: ${finalUrl}`,
         `Visible text: ${bodyText.replace(/\s+/g, " ").trim().slice(0, 1500)}`,

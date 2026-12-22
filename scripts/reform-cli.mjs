@@ -14,6 +14,8 @@ let targetDir = process.cwd();
 const help = `Usage: reform [options]        test the web project in this folder
        reform demo             try Reform on a small shop with two planted bugs
 
+  --explore           press everything in the app and map what it does
+  --change-data       let exploring save, send and delete for real
   --goal "..."        what should work, in plain words
   --test <name>       start with a saved test from tests/<name>.json
   --url <address>     use an app that is already running, or the address yours starts on
@@ -39,6 +41,8 @@ function parseArgs(argv) {
     overlay: false,
     noApproval: false,
     noOpen: false,
+    explore: false,
+    changeData: false,
     agentPort: 8787,
     proxyPort: 5190,
   };
@@ -85,6 +89,16 @@ function parseArgs(argv) {
 
     if (token === "--no-approval") {
       options.noApproval = true;
+      continue;
+    }
+
+    if (token === "--explore") {
+      options.explore = true;
+      continue;
+    }
+
+    if (token === "--change-data") {
+      options.changeData = true;
       continue;
     }
 
@@ -298,6 +312,8 @@ async function buildTargetConfig(options, appUrl) {
     },
     browserActions: test?.browserActions ?? [],
     regressionChecks: test?.regressionChecks ?? [],
+    // The demo works on a copy, so there is nothing to lose.
+    allowChanges: options.demo || options.changeData,
   };
 }
 
@@ -473,7 +489,13 @@ Reform is ready: ${agentUrl}
 Press Ctrl+C to stop.
 `);
 
-  if (options.goal || options.test) {
+  if (options.explore) {
+    await fetch(`${agentUrl}/explore`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ allowChanges: options.demo || options.changeData }),
+    });
+  } else if (options.goal || options.test) {
     await fetch(`${agentUrl}/run`, { method: "POST" });
   }
   if (!options.noOpen) {

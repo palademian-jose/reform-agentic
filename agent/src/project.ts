@@ -380,6 +380,29 @@ export async function collectEditModeContextFiles(input: {
   return relatedFiles;
 }
 
+/** Pages that the code declares by address. Best effort: it reads routes, not every router's own way to make them. */
+export async function listDeclaredRoutes(projectRoot: string) {
+  const files: string[] = [];
+  await walk(projectRoot, files);
+  const routes = new Set<string>();
+
+  for (const absolutePath of files) {
+    const relativePath = path.relative(projectRoot, absolutePath).replace(/\\/g, "/");
+    if (/\.(test|spec)\.|^tests?\//.test(relativePath) || !codeExtensions.includes(path.extname(relativePath))) continue;
+    const content = await readFile(absolutePath, "utf8");
+    for (const match of content.matchAll(/\bpath\s*[:=]\s*\{?\s*["'`](\/[^"'`]*)["'`]/g)) routes.add(match[1]);
+    // Next.js: app/about/page.tsx and pages/about.tsx
+    const page =
+      relativePath.match(/(?:^|\/)app\/(?:(.*)\/)?page\.[jt]sx?$/) ?? relativePath.match(/(?:^|\/)pages\/(.*)\.[jt]sx?$/);
+    if (page) {
+      const parts = (page[1] ?? "").split("/").filter((part) => part && part !== "index" && !/^[(@]/.test(part));
+      if (!parts.some((part) => part.startsWith("_"))) routes.add(`/${parts.join("/")}`);
+    }
+  }
+
+  return [...routes].filter((route) => !/[:*[\]$]/.test(route) && !route.startsWith("/api")).sort();
+}
+
 export async function inferLikelyRoutesForTarget(projectRoot: string, target: string, label?: string) {
   const files: string[] = [];
   await walk(projectRoot, files);

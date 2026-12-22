@@ -119,7 +119,7 @@ export async function initializeRepairState(input?: Partial<RunConfig>, hooks: R
   await emit(createRecord(normalizeRunConfig(input)), "observing", "Ready for a goal.", hooks);
 }
 
-async function launchChromium(config: RunConfig): Promise<Browser> {
+export async function launchChromium(config: RunConfig): Promise<Browser> {
   // Loaded here so that the page and the CLI can start, and explain, without a browser.
   const { chromium } = await import("playwright");
   try {
