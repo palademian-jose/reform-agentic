@@ -155,7 +155,8 @@ function render() {
   document.title = snapshot.stage === "awaiting_approval" ? "Fix ready, Reform" : `${title}, Reform`;
   document.querySelector(".matter").dataset.tone = tones[snapshot.stage] ?? "";
   $("title").textContent = title;
-  $("detail").textContent = snapshot.detail;
+  // The title already says the first word.
+  $("detail").textContent = snapshot.detail.replace(/^Fixed\. /, "");
 
   renderSeam();
   renderFix();
@@ -216,7 +217,7 @@ function renderScreen(screen) {
 
   const head = make("div", "", { class: "screen-head" });
   if (screen.shot) head.append(make("img", "", { src: `${screen.shot}?at=${mapStart}`, alt: "", loading: "lazy" }));
-  head.append(make("h2", screenName(screen)), make("p", screen.title));
+  head.append(make("h2", screen.title || screenName(screen)), make("p", screenName(screen)));
 
   const list = make("ul", "", { class: "presses" });
   for (const action of actions) {

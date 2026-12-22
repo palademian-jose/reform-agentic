@@ -12,7 +12,7 @@
   --ink: #16203a;
   --quiet: #4c5975;
   --sound: #2447d8;
-  --broken: #c2255c;
+  --broken: #a81b4d;
   --mended: #08765b;
   --line: #a9b6c8;
   --code: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
@@ -123,6 +123,12 @@ button:disabled {
   gap: 0.5rem;
 }
 
+.setup a {
+  display: inline-block;
+  padding: 0.25rem 0;
+  margin: -0.25rem 0;
+}
+
 .setup dt {
   color: var(--quiet);
 }
@@ -157,7 +163,7 @@ main {
 }
 
 .goal textarea::placeholder {
-  color: #7f8ca4;
+  color: #5f6c86;
 }
 
 .goal textarea:focus-visible {
