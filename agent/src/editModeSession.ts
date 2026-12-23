@@ -1,6 +1,7 @@
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { EditModeProposal } from "@reform/shared";
+import { replaceFirst } from "./diff.ts";
 
 interface FileBackup {
   /** Absolute path on disk */
@@ -86,7 +87,7 @@ export async function applyPatches(proposalId: string): Promise<void> {
           `Patch mismatch in ${patch.filePath}: the "before" snippet does not match the file snapshot. The LLM may have generated an incorrect patch.`,
         );
       }
-      nextContent = nextContent.replace(patch.before, patch.after);
+      nextContent = replaceFirst(nextContent, patch.before, patch.after);
     }
 
     await writeFile(absolutePath, nextContent, "utf8");

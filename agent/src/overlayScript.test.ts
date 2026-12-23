@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { __test__ } from "./overlayScript";
+import { __test__ } from "./overlayScript.ts";
 
 test("getNormalizedFlowLabel normalizes cart label variants", () => {
   assert.equal(__test__.getNormalizedFlowLabel("Add to Cart"), "add to cart");
@@ -25,6 +25,7 @@ test("getActionLabelText falls back to aria-label and title", () => {
   const fromAria = __test__.getActionLabelText({
     innerText: "",
     textContent: "",
+    innerHTML: "",
     getAttribute(name: string) {
       return name === "aria-label" ? "Add to Cart" : null;
     },
@@ -34,6 +35,7 @@ test("getActionLabelText falls back to aria-label and title", () => {
   const fromTitle = __test__.getActionLabelText({
     innerText: "",
     textContent: "",
+    innerHTML: "",
     getAttribute(name: string) {
       return name === "title" ? "Proceed to Checkout" : null;
     },

@@ -11,8 +11,12 @@
     "shared"
   ],
   "scripts": {
-    "dev": "echo \"Run workspace-specific dev commands after installing dependencies.\"",
     "cli": "node ./scripts/reform-cli.mjs",
-    "test": "npm run --workspace @reform/agent test"
+    "demo": "node ./scripts/reform-cli.mjs demo",
+    "test": "npm run --workspace @reform/agent test",
+    "typecheck": "npm run --workspace @reform/agent typecheck"
+  },
+  "engines": {
+    "node": ">=22.18"
   }
 }

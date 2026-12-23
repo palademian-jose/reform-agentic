@@ -1,4 +1,5 @@
 export type RepairStage =
+  | "planning"
   | "observing"
   | "analyzing"
   | "tracing_issue"
@@ -17,12 +18,16 @@ export type BrowserActionKind =
   | "hover"
   | "click"
   | "wait_for_text"
-  | "wait_for_url";
+  | "wait_for_url"
+  | "select"
+  | "no_errors";
 
 export interface BrowserAction {
   kind: BrowserActionKind;
   target: string;
   value?: string;
+  /** What to call the target when its own text is a selector. */
+  label?: string;
 }
 
 export interface FlowReplaySnapshot {
@@ -51,7 +56,8 @@ export interface VisualPlaybackConfig {
   actionDelayMs: number;
 }
 
-export type LlmProvider = "openrouter" | "zai" | "openai";
+/** `scripted` replays canned replies for the offline demo. No model is called. */
+export type LlmProvider = "anthropic" | "openrouter" | "zai" | "openai" | "scripted";
 
 export interface RunConfig {
   goal: string;
@@ -61,11 +67,84 @@ export interface RunConfig {
   autoRetestLocal: boolean;
   maxRetries: number;
   llmProvider: LlmProvider;
-  llmFallbackProvider: LlmProvider | null;
+  /** Overrides the model for every job. Empty means the provider's own choice. */
   model: string;
   visualPlayback: VisualPlaybackConfig;
+  /** The steps to run. Empty means Reform plans them from the goal. */
   browserActions: BrowserAction[];
   regressionChecks: RegressionCheck[];
+  /** Whether exploring may send requests that change the app's data. */
+  allowChanges: boolean;
+}
+
+export type StepStatus = "waiting" | "running" | "passed" | "failed";
+
+/** One browser step as it runs, so the page can follow along. */
+export interface FlowStepEvent {
+  pass: "first" | "retest";
+  index: number;
+  status: StepStatus;
+  /** Path of a picture of the app after this step. */
+  shot?: string;
+}
+
+/** A function in the app's own code. */
+export interface AppFunction {
+  name: string;
+  file: string;
+  /** Known when the function is found in the project's files. */
+  line?: number;
+}
+
+/** One state of the app that Reform has seen: a page and the controls it offers. */
+export interface AppScreen {
+  id: string;
+  path: string;
+  title: string;
+  /** How many presses it takes to get here. */
+  depth: number;
+  shot: string;
+}
+
+/** One thing that a person can press on a screen, and what came of pressing it. */
+export interface AppAction {
+  id: string;
+  screenId: string;
+  label: string;
+  status: "waiting" | "done" | "left";
+  /** Why it was left alone. */
+  reason?: string;
+  /** The screen it ends on. The same as `screenId` when it stays there. */
+  leadsTo?: string;
+  effects: string[];
+  requests: string[];
+  functions: AppFunction[];
+  problem?: string;
+  /** Every step from a clean start up to and including this one. */
+  steps: BrowserAction[];
+}
+
+export interface ExploreMap {
+  status: "running" | "done" | "stopped" | "failed";
+  detail: string;
+  /** Whether requests that change data were sent, or held back. */
+  changedData: boolean;
+  screens: AppScreen[];
+  actions: AppAction[];
+  /** Loop-free ways through the app, as action ids. Long lists are cut. */
+  paths: string[][];
+  pathCount: number;
+  pathCountIsMinimum: boolean;
+  functionsRun: number;
+  functionsFound: number;
+  functionsNotRun: AppFunction[];
+  /** What this map leaves out, in plain words. */
+  gaps: string[];
+}
+
+export interface SavedFlow {
+  id: string;
+  goal: string;
 }
 
 export interface GoalRun {
@@ -101,7 +180,13 @@ export interface ProposedFilePatch {
 
 export interface PendingPatch {
   id: string;
+  /** What is broken, in plain words. */
+  rootCause: string;
   rationale: string;
+  /** Which attempt this is, counted from 1. */
+  attempt: number;
+  /** The model that wrote it. */
+  model: string;
   targetFiles: string[];
   confidence: number;
   edits: ProposedFilePatch[];
@@ -115,6 +200,8 @@ export interface ScreenshotSummary {
 export interface RegressionResult {
   path: string;
   passed: boolean;
+  /** The check already failed before Reform changed anything. */
+  failedBefore?: boolean;
   detail: string;
 }
 
@@ -131,12 +218,16 @@ export interface RepairStateSnapshot {
   stage: RepairStage;
   timestamp: string;
   detail: string;
+  /** The steps in plain words, in the order of `config.browserActions`. */
+  stepLabels?: string[];
   primaryFlow?: FlowReplaySnapshot | null;
   evidence: EvidenceSummary;
   patch: PatchSummary;
   screenshots: ScreenshotSummary;
   pendingPatch: PendingPatch | null;
   regressions: RegressionResult[];
+  /** Whether a verified fix is in the project and can still be undone. */
+  canUndo?: boolean;
 }
 
 export interface FrameworkInfo {

@@ -135,7 +135,6 @@ function scoreFunctionCandidate(name: string) {
 export function renderOverlayScript(agentBaseUrl: string) {
   return `(() => {
   const AGENT_BASE_URL = ${JSON.stringify(agentBaseUrl)};
-  const WS_URL = AGENT_BASE_URL.replace(/^http/, "ws");
   const STORAGE_KEY = "__REFORM_OVERLAY_STATE__";
   const ACTION_LABEL_PATTERNS = ${JSON.stringify(ACTION_LABEL_PATTERNS)};
   const ACTION_FUNCTION_HINTS = ${JSON.stringify(ACTION_FUNCTION_HINTS)};
@@ -1257,6 +1256,7 @@ export function renderOverlayScript(agentBaseUrl: string) {
             <div class="reform-field">
               <label for="reform-llm-provider">LLM Provider</label>
               <select id="reform-llm-provider" class="reform-select">
+                <option value="anthropic">Claude</option>
                 <option value="openrouter">OpenRouter</option>
                 <option value="zai">z.ai</option>
                 <option value="openai">OpenAI</option>
@@ -1264,10 +1264,9 @@ export function renderOverlayScript(agentBaseUrl: string) {
             </div>
             <div class="reform-field">
               <label for="reform-llm-model">Model</label>
-              <input id="reform-llm-model" class="reform-input" placeholder="Model from REFORM_LLM_MODEL or x-ai/grok-4.20-beta" />
+              <input id="reform-llm-model" class="reform-input" placeholder="Leave empty for the default" />
             </div>
           </div>
-          <div class="reform-helper">Fallback is fixed to z.ai.</div>
           <textarea id="reform-config" class="reform-textarea"></textarea>
           <div class="reform-validation" id="reform-config-validation" data-tone="good">Config looks ready to run.</div>
         </section>
@@ -1506,6 +1505,7 @@ export function renderOverlayScript(agentBaseUrl: string) {
 
   function prettifyProvider(provider) {
     if (!provider) return "Unknown";
+    if (provider === "anthropic") return "Claude";
     if (provider === "zai") return "z.ai";
     if (provider === "openrouter") return "OpenRouter";
     if (provider === "openai") return "OpenAI";
@@ -1527,7 +1527,7 @@ export function renderOverlayScript(agentBaseUrl: string) {
       state.localRun?.config?.model ||
       state.health?.config?.model ||
       editableConfig?.model ||
-      "Unknown"
+      "Default"
     );
   }
 
@@ -1538,12 +1538,12 @@ export function renderOverlayScript(agentBaseUrl: string) {
       state.localRun?.config?.llmProvider ||
       state.health?.config?.llmProvider ||
       editableConfig?.llmProvider ||
-      "openrouter"
+      "anthropic"
     );
   }
 
   function syncLlmControlsFromConfig(config) {
-    const provider = config?.llmProvider || "openrouter";
+    const provider = config?.llmProvider || "anthropic";
     const model = config?.model || "";
     els.llmProvider.value = provider;
     els.llmModel.value = model;
@@ -1602,11 +1602,9 @@ export function renderOverlayScript(agentBaseUrl: string) {
   function updateConfigFromLlmControls() {
     try {
       const parsed = JSON.parse(els.config.value || "{}");
-      parsed.llmProvider = els.llmProvider.value || "openrouter";
-      parsed.llmFallbackProvider = "zai";
-      // Use the model from input, or existing parsed.model (which came from server config with REFORM_LLM_MODEL)
-      // The hardcoded fallback should match config.ts default
-      parsed.model = els.llmModel.value.trim() || parsed.model || "x-ai/grok-4.20-beta";
+      parsed.llmProvider = els.llmProvider.value || "anthropic";
+      // Empty means the provider's default.
+      parsed.model = els.llmModel.value.trim();
       els.config.value = JSON.stringify(parsed, null, 2);
       state.configText = els.config.value;
       validateConfigEditor();
@@ -3257,8 +3255,6 @@ export function renderOverlayScript(agentBaseUrl: string) {
     const config = {
       ...payload.config,
       appUrl: window.location.origin,
-      llmProvider: payload.config?.llmProvider || "openrouter",
-      llmFallbackProvider: payload.config?.llmFallbackProvider ?? "zai",
     };
     state.configText = JSON.stringify(config, null, 2);
     els.config.value = state.configText;
@@ -3412,40 +3408,20 @@ export function renderOverlayScript(agentBaseUrl: string) {
     await postJson("/reject");
   });
 
-  let socket = null;
-  let reconnectTimer = null;
-  let manualSocketClose = false;
+  let events = null;
 
-  function scheduleSocketReconnect() {
-    if (reconnectTimer) return;
-    reconnectTimer = window.setTimeout(() => {
-      reconnectTimer = null;
-      state.socketState = "connecting";
-      renderState();
-      connectSocket();
-    }, 1200);
-  }
-
-  function connectSocket() {
-    if (socket && socket.readyState === WebSocket.OPEN) return;
-    socket = new WebSocket(WS_URL);
-    socket.addEventListener("open", () => {
-      manualSocketClose = false;
+  function connectEvents() {
+    // The browser reconnects by itself when the agent restarts.
+    events = new EventSource(AGENT_BASE_URL + "/events");
+    events.addEventListener("open", () => {
       state.socketState = "open";
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
       renderState();
     });
-    socket.addEventListener("close", () => {
+    events.addEventListener("error", () => {
       state.socketState = "closed";
       renderState();
-      if (!manualSocketClose) {
-        scheduleSocketReconnect();
-      }
     });
-    socket.addEventListener("message", (event) => {
+    events.addEventListener("message", (event) => {
       const message = JSON.parse(event.data);
       if (message.type === "state") {
         const previousStage = state.repairState ? state.repairState.stage : null;
@@ -3531,7 +3507,7 @@ export function renderOverlayScript(agentBaseUrl: string) {
     });
   }
 
-  connectSocket();
+  connectEvents();
   getHealth().catch((error) => {
     state.logs.push({ id: String(Date.now()), timestamp: new Date().toISOString(), level: "error", message: error.message });
     renderLogs();
@@ -3560,8 +3536,7 @@ export function renderOverlayScript(agentBaseUrl: string) {
     },
     close() { setCollapsed(true); },
     destroy() {
-      manualSocketClose = true;
-      socket?.close();
+      events?.close();
       document.removeEventListener("click", handleRecordingClick, true);
       document.removeEventListener("focusin", handleRecordingInput, true);
       document.removeEventListener("change", handleRecordingChange, true);

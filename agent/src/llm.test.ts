@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { __test__ } from "./llm";
+import { __test__ } from "./llm.ts";
 
 test("parseProposalResponse accepts fenced JSON", () => {
   const parsed = __test__.parseProposalResponse(`\`\`\`json

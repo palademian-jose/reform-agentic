@@ -1,13 +1,13 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium, type ConsoleMessage, type Locator, type Page } from "playwright";
+import type { Browser } from "playwright";
 import type {
   AgentLogEntry,
-  BrowserAction,
   EvidenceSummary,
-  GoalRun,
   FlowReplaySnapshot,
+  FlowStepEvent,
+  GoalRun,
   PatchSummary,
   PendingPatch,
   RegressionCheck,
@@ -17,41 +17,38 @@ import type {
   RunConfig,
   ScreenshotSummary,
 } from "@reform/shared";
-import { normalizeRunConfig } from "./config";
-import { proposePatchWithLlm } from "./llm";
+import { createFlowSnapshot, describeAction, runFlow, runRegressionChecks } from "./browserFlow.ts";
+import { normalizeRunConfig } from "./config.ts";
+import { outlinePage, planFlow } from "./flowPlanner.ts";
+import { pickRepairTask, proposePatchWithLlm, type PreviousAttempt } from "./llm.ts";
+import { describeModel } from "./models.ts";
 import {
-  applyProposedEdits,
   collectCandidateFiles,
   ensureProjectRoot,
-  previewProposedEdits,
-} from "./project";
+  planEdits,
+  scanProjectFramework,
+  undoChanges,
+  writeChanges,
+  type FileChange,
+} from "./project.ts";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = path.resolve(__dirname, "../..");
-const runtimeDir = path.join(rootDir, "agent/runtime");
-const runtimeAssetsDir = path.join(runtimeDir, "assets");
+const runtimeDir = fileURLToPath(new URL("../runtime", import.meta.url));
 
-const emptyEvidence: EvidenceSummary = {
-  consoleErrors: [],
-  networkFailures: [],
-  domNotes: [],
-};
+export interface ApprovalDecision {
+  approved: boolean;
+  /** What the developer wants instead. With a note, Reform tries again. */
+  note?: string;
+}
 
-const emptyPatch: PatchSummary = {
-  filePath: "",
-  reason: "",
-  diffSummary: "",
-};
-
-const emptyScreenshots: ScreenshotSummary = {
-  beforePath: "",
-  afterPath: "",
-};
-
-interface RepairLoopHooks {
+export interface RepairLoopHooks {
   onState?: (snapshot: RepairStateSnapshot) => Promise<void> | void;
   onLog?: (entry: AgentLogEntry) => void;
-  requestApproval?: (pendingPatch: PendingPatch) => Promise<boolean>;
+  onStep?: (step: FlowStepEvent) => void;
+  requestApproval?: (pendingPatch: PendingPatch) => Promise<ApprovalDecision>;
+  /** Called with the edits of a verified fix, so that they can be undone later. */
+  onFixKept?: (changes: FileChange[]) => void;
+  launchBrowser?: (config: RunConfig) => Promise<Browser>;
+  signal?: AbortSignal;
 }
 
 interface LocalEscalationInput extends Partial<RunConfig> {
@@ -60,11 +57,17 @@ interface LocalEscalationInput extends Partial<RunConfig> {
   localCurrentUrl?: string;
 }
 
-interface FlowCaptureResult {
+/** Everything about a run except its stage and detail. Each snapshot sent out is this plus those two. */
+interface RunRecord {
+  config: RunConfig;
+  run: GoalRun;
+  primaryFlow: FlowReplaySnapshot | null;
   evidence: EvidenceSummary;
-  primaryFlowPassed: boolean;
-  failureDetail?: string;
-  flow: FlowReplaySnapshot;
+  patch: PatchSummary;
+  screenshots: ScreenshotSummary;
+  pendingPatch: PendingPatch | null;
+  regressions: RegressionResult[];
+  canUndo: boolean;
 }
 
 function createLog(level: AgentLogEntry["level"], message: string): AgentLogEntry {
@@ -76,439 +79,88 @@ function createLog(level: AgentLogEntry["level"], message: string): AgentLogEntr
   };
 }
 
-function createRun(config: RunConfig): GoalRun {
+function createRecord(config: RunConfig): RunRecord {
   return {
-    id: `run_${Date.now()}`,
-    goal: config.goal,
-    expectedOutcome: "Primary flow succeeds and regression checks stay healthy.",
-    stage: "observing",
-    summary: "Waiting for the browser run to begin.",
-    retryCount: 0,
-    maxRetries: config.maxRetries,
-  };
-}
-
-function createInitialSnapshot(config: RunConfig): RepairStateSnapshot {
-  return {
-    run: createRun(config),
     config,
-    stage: "observing",
-    timestamp: "",
-    detail: "Waiting for the agent to start the flow.",
+    run: {
+      id: `run_${Date.now()}`,
+      goal: config.goal,
+      expectedOutcome: "The flow works and nothing that worked before is broken.",
+      stage: "observing",
+      retryCount: 0,
+      maxRetries: config.maxRetries,
+    },
     primaryFlow: null,
-    evidence: emptyEvidence,
-    patch: emptyPatch,
-    screenshots: emptyScreenshots,
+    evidence: { consoleErrors: [], networkFailures: [], domNotes: [] },
+    patch: { filePath: "", reason: "", diffSummary: "" },
+    screenshots: { beforePath: "", afterPath: "" },
     pendingPatch: null,
     regressions: [],
+    canUndo: false,
   };
 }
 
-async function persistSnapshot(snapshot: RepairStateSnapshot) {
-  const payload = `${JSON.stringify(snapshot, null, 2)}\n`;
-  await mkdir(runtimeDir, { recursive: true });
-  await writeFile(path.join(runtimeDir, "repair-state.json"), payload, "utf8");
-}
-
-async function emitStage(
-  config: RunConfig,
-  run: GoalRun,
-  stage: RepairStage,
-  detail: string,
-  hooks: RepairLoopHooks,
-  options?: {
-    evidence?: EvidenceSummary;
-    patch?: PatchSummary;
-    screenshots?: ScreenshotSummary;
-    pendingPatch?: PendingPatch | null;
-    regressions?: RegressionResult[];
-    primaryFlow?: FlowReplaySnapshot | null;
-  },
-) {
+async function emit(record: RunRecord, stage: RepairStage, detail: string, hooks: RepairLoopHooks) {
+  record.run = { ...record.run, stage };
   const snapshot: RepairStateSnapshot = {
-    run: { ...run, stage },
-    config,
+    ...record,
     stage,
-    timestamp: new Date().toISOString(),
     detail,
-    primaryFlow: options?.primaryFlow ?? null,
-    evidence: options?.evidence ?? emptyEvidence,
-    patch: options?.patch ?? emptyPatch,
-    screenshots: options?.screenshots ?? emptyScreenshots,
-    pendingPatch: options?.pendingPatch ?? null,
-    regressions: options?.regressions ?? [],
+    timestamp: new Date().toISOString(),
+    stepLabels: record.config.browserActions.map(describeAction),
   };
-
-  await persistSnapshot(snapshot);
-  hooks.onLog?.(createLog("info", `${stage}: ${detail}`));
+  await mkdir(runtimeDir, { recursive: true });
+  await writeFile(path.join(runtimeDir, "repair-state.json"), `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
+  hooks.onLog?.(createLog(stage === "needs_review" ? "warn" : "info", `${stage}: ${detail}`));
   await hooks.onState?.(snapshot);
-  return snapshot;
 }
 
-function resolveLocator(page: Page, target: string) {
-  if (target.startsWith("label:")) {
-    return page.getByLabel(target.slice(6));
-  }
-
-  if (target.startsWith("role:")) {
-    const parts = target.split(":");
-    const role = parts[1];
-    const name = parts.slice(2).join(":");
-    return page.getByRole(role as Parameters<Page["getByRole"]>[0], {
-      name,
-      exact: true,
-    });
-  }
-
-  if (target.startsWith("text:")) {
-    return page.getByText(target.slice(5));
-  }
-
-  return page.locator(target);
+export async function initializeRepairState(input?: Partial<RunConfig>, hooks: RepairLoopHooks = {}) {
+  await emit(createRecord(normalizeRunConfig(input)), "observing", "Ready for a goal.", hooks);
 }
 
-function sleep(ms: number) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function createFlowSnapshot(
-  config: RunConfig,
-  options: {
-    currentActionIndex: number | null;
-    failingActionIndex: number | null;
-    failingAction: BrowserAction | null;
-    finalUrl: string;
-    failureReason: string | null;
-    capturedAt?: string;
-  },
-): FlowReplaySnapshot {
-  const startAction = config.browserActions.find((action) => action.kind === "goto") || config.browserActions[0] || null;
-  const startUrl = startAction?.kind === "goto"
-    ? new URL(startAction.target, config.appUrl).toString()
-    : config.appUrl;
-
-  return {
-    id: `flow_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-    label: config.goal,
-    startUrl,
-    browserActions: config.browserActions.map((action) => ({ ...action })),
-    regressionChecks: config.regressionChecks.map((check) => ({ ...check })),
-    capturedAt: options.capturedAt || new Date().toISOString(),
-    currentActionIndex: options.currentActionIndex,
-    failingActionIndex: options.failingActionIndex,
-    failingAction: options.failingAction ? { ...options.failingAction } : null,
-    finalUrl: options.finalUrl,
-    failureReason: options.failureReason,
-  };
-}
-
-async function ensurePlaybackCursor(page: Page) {
-  await page
-    .evaluate(() => {
-      const cursorId = "__reform_playback_cursor__";
-      const styleId = "__reform_playback_cursor_style__";
-
-      if (!document.getElementById(styleId)) {
-        const style = document.createElement("style");
-        style.id = styleId;
-        style.textContent = `
-          #${cursorId} {
-            position: fixed;
-            left: 0;
-            top: 0;
-            width: 18px;
-            height: 18px;
-            border-radius: 999px;
-            border: 2px solid rgba(255, 255, 255, 0.92);
-            background: rgba(98, 175, 255, 0.35);
-            box-shadow:
-              0 0 0 8px rgba(98, 175, 255, 0.14),
-              0 10px 30px rgba(0, 0, 0, 0.24);
-            transform: translate(-50%, -50%);
-            pointer-events: none;
-            z-index: 2147483647;
-            transition:
-              left 80ms linear,
-              top 80ms linear,
-              transform 90ms ease,
-              box-shadow 120ms ease,
-              opacity 120ms ease;
-            opacity: 0;
-          }
-          #${cursorId}[data-visible="true"] {
-            opacity: 1;
-          }
-          #${cursorId}[data-clicking="true"] {
-            transform: translate(-50%, -50%) scale(0.88);
-            box-shadow:
-              0 0 0 12px rgba(255, 193, 107, 0.22),
-              0 12px 32px rgba(0, 0, 0, 0.28);
-          }
-        `;
-        document.head.appendChild(style);
-      }
-
-      if (!document.getElementById(cursorId)) {
-        const cursor = document.createElement("div");
-        cursor.id = cursorId;
-        cursor.setAttribute("data-visible", "false");
-        document.documentElement.appendChild(cursor);
-      }
-    })
-    .catch(() => {});
-}
-
-async function setPlaybackCursorPosition(page: Page, point: { x: number; y: number }, clicking = false) {
-  await page
-    .evaluate(
-      ({ x, y, clicking: isClicking }) => {
-        const cursor = document.getElementById("__reform_playback_cursor__");
-        if (!cursor) return;
-        cursor.setAttribute("data-visible", "true");
-        cursor.setAttribute("data-clicking", isClicking ? "true" : "false");
-        cursor.setAttribute("style", `left:${x}px;top:${y}px;`);
-      },
-      { x: point.x, y: point.y, clicking },
-    )
-    .catch(() => {});
-}
-
-async function moveMouseToLocator(page: Page, locator: Locator, config: RunConfig) {
-  await ensurePlaybackCursor(page);
-  await locator.waitFor({ state: "visible", timeout: 3000 });
-  await locator.scrollIntoViewIfNeeded().catch(() => {});
-
-  const box = await locator.boundingBox();
-  if (!box) return null;
-
-  const point = {
-    x: box.x + box.width / 2,
-    y: box.y + box.height / 2,
-  };
-  const steps = config.visualPlayback.showCursor
-    ? Math.max(2, Math.round(config.visualPlayback.moveDurationMs / 16))
-    : 1;
-
-  await page.mouse.move(point.x, point.y, { steps });
-  await setPlaybackCursorPosition(page, point);
-  return point;
-}
-
-interface BrowserActionExecutionHooks {
-  onActionStart?: (index: number, action: BrowserAction) => void;
-  onActionComplete?: (index: number, action: BrowserAction) => void;
-}
-
-async function runBrowserActions(
-  page: Page,
-  appUrl: string,
-  actions: BrowserAction[],
-  config: RunConfig,
-  hooks: BrowserActionExecutionHooks = {},
-) {
-  for (let index = 0; index < actions.length; index += 1) {
-    const action = actions[index];
-    hooks.onActionStart?.(index, action);
-
-    if (action.kind === "goto") {
-      await page.goto(new URL(action.target, appUrl).toString(), { waitUntil: "networkidle" });
-      if (config.visualPlayback.showCursor) {
-        await ensurePlaybackCursor(page);
-      }
-      hooks.onActionComplete?.(index, action);
-      continue;
-    }
-
-    if (action.kind === "fill") {
-      await resolveLocator(page, action.target).fill(action.value ?? "");
-      continue;
-    }
-
-    if (action.kind === "click") {
-      const locator = resolveLocator(page, action.target);
-      const shouldAnimatePointer = config.visualPlayback.showCursor;
-
-      if (shouldAnimatePointer) {
-        const point = await moveMouseToLocator(page, locator, config);
-        if (point) {
-          await sleep(config.visualPlayback.actionDelayMs);
-          await setPlaybackCursorPosition(page, point, true);
-          await page.mouse.click(point.x, point.y, { delay: config.visualPlayback.actionDelayMs });
-          await setPlaybackCursorPosition(page, point, false);
-          hooks.onActionComplete?.(index, action);
-          continue;
-        }
-      }
-
-      await locator.click();
-      hooks.onActionComplete?.(index, action);
-      continue;
-    }
-
-    if (action.kind === "hover") {
-      const locator = resolveLocator(page, action.target);
-
-      if (config.visualPlayback.showCursor) {
-        const point = await moveMouseToLocator(page, locator, config);
-        if (point) {
-          await sleep(config.visualPlayback.actionDelayMs);
-          hooks.onActionComplete?.(index, action);
-          continue;
-        }
-      }
-
-      await locator.hover();
-      hooks.onActionComplete?.(index, action);
-      continue;
-    }
-
-    if (action.kind === "wait_for_text") {
-      await resolveLocator(page, action.target).waitFor({ state: "visible", timeout: 3000 });
-      hooks.onActionComplete?.(index, action);
-      continue;
-    }
-
-    if (action.kind === "wait_for_url") {
-      await page.waitForURL(new RegExp(action.target), { timeout: 3000 });
-      hooks.onActionComplete?.(index, action);
-    }
-  }
-}
-
-async function captureEvidence(page: Page, config: RunConfig): Promise<FlowCaptureResult> {
-  const consoleErrors: string[] = [];
-  const requestFailures: string[] = [];
-  let currentActionIndex: number | null = null;
-  let currentAction: BrowserAction | null = null;
-
-  page.on("console", (message: ConsoleMessage) => {
-    if (message.type() === "error") {
-      consoleErrors.push(message.text());
-    }
-  });
-
-  page.on("requestfailed", (request) => {
-    requestFailures.push(`${request.method()} ${request.url()}`);
-  });
-
-  let primaryFlowPassed = true;
-  let failureDetail: string | undefined;
-
+export async function launchChromium(config: RunConfig): Promise<Browser> {
+  // Loaded here so that the page and the CLI can start, and explain, without a browser.
+  const { chromium } = await import("playwright");
   try {
-    await runBrowserActions(page, config.appUrl, config.browserActions, config, {
-      onActionStart: (index, action) => {
-        currentActionIndex = index;
-        currentAction = action;
-      },
-      onActionComplete: (index) => {
-        currentActionIndex = index;
-      },
-    });
+    return await chromium.launch({ headless: !config.visualPlayback.showCursor && config.visualPlayback.headless });
   } catch (error) {
-    primaryFlowPassed = false;
-    failureDetail = error instanceof Error ? error.message : "Primary flow failed.";
-  }
-
-  const bodyText = (await page.locator("body").textContent().catch(() => "")) ?? "";
-
-  return {
-    primaryFlowPassed,
-    failureDetail,
-    flow: createFlowSnapshot(config, {
-      currentActionIndex,
-      failingActionIndex: primaryFlowPassed ? null : currentActionIndex,
-      failingAction: primaryFlowPassed ? null : currentAction,
-      finalUrl: page.url(),
-      failureReason: failureDetail ?? null,
-    }),
-    evidence: {
-      consoleErrors,
-      networkFailures: requestFailures,
-      domNotes: [
-        `Current URL: ${page.url()}`,
-        `Body excerpt: ${bodyText.slice(0, 240)}`,
-        primaryFlowPassed
-          ? "Primary flow completed without Playwright action failures."
-          : `Primary flow failure: ${failureDetail}`,
-      ],
-    } satisfies EvidenceSummary,
-  };
-}
-
-async function captureScreenshot(page: Page, filename: string) {
-  await mkdir(runtimeAssetsDir, { recursive: true });
-  const destination = path.join(runtimeAssetsDir, filename);
-  await page.screenshot({ path: destination, fullPage: true });
-  return `/runtime/${filename}`;
-}
-
-async function runRegressionChecks(
-  page: Page,
-  config: RunConfig,
-  checks: RegressionCheck[],
-): Promise<RegressionResult[]> {
-  const results: RegressionResult[] = [];
-
-  for (const check of checks) {
-    try {
-      await page.goto(new URL(check.path, config.appUrl).toString(), { waitUntil: "networkidle" });
-      const bodyText = ((await page.locator("body").textContent().catch(() => "")) ?? "").trim();
-      const expectText = check.expectText ? await page.getByText(check.expectText).isVisible() : bodyText.length > 20;
-      results.push({
-        path: check.path,
-        passed: Boolean(expectText),
-        detail: expectText
-          ? `Expectation satisfied for ${check.path}`
-          : `Expectation failed for ${check.path}`,
-      });
-    } catch (error) {
-      results.push({
-        path: check.path,
-        passed: false,
-        detail: error instanceof Error ? error.message : "Regression check failed.",
-      });
+    const message = error instanceof Error ? error.message : String(error);
+    if (/Executable doesn't exist/i.test(message)) {
+      throw new Error("Reform's test browser isn't installed. Run: npx playwright install chromium");
     }
+    throw error;
   }
-
-  return results;
 }
 
-async function driveRepairFromEvidence(
-  config: RunConfig,
-  run: GoalRun,
-  evidence: EvidenceSummary,
+async function assertAppIsUp(appUrl: string) {
+  try {
+    await fetch(appUrl, { redirect: "manual", signal: AbortSignal.timeout(10000) });
+  } catch {
+    throw new Error(`Nothing is answering at ${appUrl}. Start the app, then run the test again.`);
+  }
+}
+
+/** Asks the model for a fix and places it in the files' current content, without writing. */
+async function proposeFix(
+  record: RunRecord,
+  attempt: number,
   currentUrl: string,
+  previousAttempts: PreviousAttempt[],
   hooks: RepairLoopHooks,
-  screenshots: ScreenshotSummary,
-  primaryFlow?: FlowReplaySnapshot | null,
 ) {
-  await emitStage(
-    config,
-    run,
-    "analyzing",
-    "Collected browser evidence and starting project inspection.",
-    hooks,
-    {
-      evidence,
-      screenshots,
-      primaryFlow: primaryFlow ?? null,
-    },
-  );
-
+  const { config, evidence } = record;
   const candidateFiles = await collectCandidateFiles(config, evidence);
-  hooks.onLog?.(createLog("info", `Scanned ${candidateFiles.length} candidate files for LLM targeting.`));
+  if (candidateFiles.length === 0) {
+    throw new Error(`No source files found in ${config.projectRoot}.`);
+  }
 
-  await emitStage(
-    config,
-    run,
+  const task = pickRepairTask(previousAttempts);
+  await emit(
+    record,
     "tracing_issue",
-    "Sending failure evidence and candidate files to the LLM for dynamic targeting.",
+    `Looking for the cause in ${candidateFiles.length} files with ${describeModel(config, task) || config.llmProvider}.`,
     hooks,
-    {
-      evidence,
-      screenshots,
-      primaryFlow: primaryFlow ?? null,
-    },
   );
 
   const proposal = await proposePatchWithLlm({
@@ -516,430 +168,295 @@ async function driveRepairFromEvidence(
     evidence,
     candidateFiles,
     currentUrl,
+    previousAttempts,
+    framework: await scanProjectFramework(config.projectRoot).catch(() => null),
   });
-
-  const { patches: appliedEditsPreview } = await previewProposedEdits(config, proposal.patches);
-  if (appliedEditsPreview.length === 0) {
-    throw new Error(`No valid patches after preview: ${proposal.patches.length} proposed, all skipped due to mismatches`);
+  const { patches, changes, skipped } = await planEdits(config.projectRoot, proposal.patches);
+  for (const reason of skipped) {
+    hooks.onLog?.(createLog("warn", `edit_skipped: ${reason}`));
   }
 
   const pendingPatch: PendingPatch = {
     id: `patch_${Date.now()}`,
+    attempt,
+    model: proposal.model,
+    rootCause: proposal.rootCause || proposal.rationale,
     rationale: proposal.rationale,
     confidence: proposal.confidence,
-    targetFiles: proposal.targetFiles,
-    edits: appliedEditsPreview,
+    targetFiles: [...new Set(patches.map((patch) => patch.filePath))],
+    edits: patches,
   };
+  // A fix with a part missing is a different fix, so don't offer half of one.
+  const problem = skipped[0] ?? (patches.length === 0 ? "The model found no safe edit." : null);
+  return { pendingPatch, changes, problem, regressionChecks: proposal.regressionChecks };
+}
 
-  const patchSummary: PatchSummary = {
-    filePath: proposal.targetFiles[0] ?? "",
-    reason: proposal.rationale,
-    diffSummary: proposal.patches.map((patch) => patch.reason).join(" | "),
+async function decide(record: RunRecord, pendingPatch: PendingPatch, hooks: RepairLoopHooks): Promise<ApprovalDecision> {
+  record.pendingPatch = pendingPatch;
+  record.patch = {
+    filePath: pendingPatch.targetFiles[0] ?? "",
+    reason: pendingPatch.rationale,
+    diffSummary: pendingPatch.edits.map((edit) => edit.reason).join(" | "),
   };
-
-  await emitStage(
-    config,
-    run,
-    "proposing_patch",
-    "LLM patch proposal generated. Waiting for approval policy.",
-    hooks,
-    {
-      evidence,
-      patch: patchSummary,
-      screenshots,
-      pendingPatch,
-      primaryFlow: primaryFlow ?? null,
-    },
-  );
-
-  let approved = !config.requireApproval;
-
-  if (config.requireApproval) {
-    await emitStage(
-      config,
-      run,
-      "awaiting_approval",
-      "Patch proposal is waiting for explicit approval in the overlay.",
-      hooks,
-      {
-        evidence,
-        patch: patchSummary,
-        screenshots,
-        pendingPatch,
-        primaryFlow: primaryFlow ?? null,
-      },
-    );
-
-    approved = (await hooks.requestApproval?.(pendingPatch)) ?? false;
+  await emit(record, "proposing_patch", "Found a cause and wrote a fix.", hooks);
+  if (!record.config.requireApproval) {
+    return { approved: true };
   }
+  await emit(record, "awaiting_approval", "The fix is waiting for you. No file has changed yet.", hooks);
+  return (await hooks.requestApproval?.(pendingPatch)) ?? { approved: false };
+}
 
-  if (!approved) {
-    await emitStage(
-      config,
-      run,
-      "needs_review",
-      "Patch proposal was rejected or no approval was received.",
-      hooks,
-      {
-        evidence,
-        patch: patchSummary,
-        screenshots,
-        pendingPatch,
-        primaryFlow: primaryFlow ?? null,
-      },
-    );
-    return { continued: false, patchSummary: null, regressionChecks: proposal.regressionChecks };
-  }
-
-  const { patches: appliedEdits } = await applyProposedEdits(config, pendingPatch.edits);
-  if (appliedEdits.length === 0) {
-    throw new Error(`No patches applied: All skipped due to mismatches`);
-  }
-  pendingPatch.edits = appliedEdits;
-
-  await emitStage(
-    config,
-    run,
-    "applying_fix",
-    "Applying approved edits to the target project.",
-    hooks,
-      {
-        evidence,
-        patch: {
-          ...patchSummary,
-          diffSummary: appliedEdits.map((edit) => edit.reason).join(" | "),
-        },
-        screenshots,
-        pendingPatch,
-        primaryFlow: primaryFlow ?? null,
-      },
-    );
+function asAttempt(outcome: PreviousAttempt["outcome"], detail: string, patch: PendingPatch): PreviousAttempt {
   return {
-    continued: true,
-    patchSummary,
-    regressionChecks: proposal.regressionChecks,
+    outcome,
+    detail,
+    patches: patch.edits.map(({ filePath, before, after }) => ({ filePath, before, after })),
   };
 }
 
-export async function initializeRepairState(input?: Partial<RunConfig>, hooks: RepairLoopHooks = {}) {
-  const config = normalizeRunConfig(input);
-  const snapshot = createInitialSnapshot(config);
-  await persistSnapshot(snapshot);
-  hooks.onLog?.(createLog("info", "observing: Waiting for the agent to start the flow."));
-  await hooks.onState?.(snapshot);
-}
-
+/**
+ * The in-page overlay found a failure itself. Diagnose it from what the overlay
+ * saw and apply the approved fix. The overlay then replays the flow.
+ */
 export async function runRepairFromLocalFailure(input?: LocalEscalationInput, hooks: RepairLoopHooks = {}) {
   const config = normalizeRunConfig(input);
   await ensureProjectRoot(config.projectRoot);
-  const run = createRun(config);
-  const detail = input?.localFailureReason || "Received a same-tab failure report from the overlay.";
-  const evidence = input?.localEvidence ?? {
-    consoleErrors: [],
-    networkFailures: [],
-    domNotes: [detail],
+  const record = createRecord(config);
+  const detail = input?.localFailureReason || "The overlay reported a failure.";
+  const currentUrl = input?.localCurrentUrl ?? config.appUrl;
+  record.run.retryCount = 1;
+  record.evidence = {
+    consoleErrors: input?.localEvidence?.consoleErrors ?? [],
+    networkFailures: input?.localEvidence?.networkFailures ?? [],
+    domNotes: [...(input?.localEvidence?.domNotes ?? []), `Overlay failure reason: ${detail}`],
   };
-  const primaryFlow = createFlowSnapshot(config, {
+  record.primaryFlow = createFlowSnapshot(config, {
     currentActionIndex: 0,
     failingActionIndex: null,
     failingAction: null,
-    finalUrl: input?.localCurrentUrl ?? config.appUrl,
+    finalUrl: currentUrl,
     failureReason: detail,
   });
 
-  await emitStage(
-    config,
-    run,
-    "observing",
-    "Received same-tab failure evidence from the overlay. Skipping browser replay and starting diagnosis.",
-    hooks,
-    {
-      evidence,
-      primaryFlow,
-    },
-  );
-
-  run.retryCount = 1;
-  let localResult;
   try {
-    localResult = await driveRepairFromEvidence(
-      config,
-      run,
-      {
-        ...evidence,
-        domNotes: [
-          ...evidence.domNotes,
-          `Overlay failure reason: ${detail}`,
-        ],
-      },
-      input?.localCurrentUrl ?? config.appUrl,
+    await emit(record, "observing", "Received a failure from the overlay.", hooks);
+    const { pendingPatch, changes, problem } = await proposeFix(record, 1, currentUrl, [], hooks);
+    if (problem) {
+      record.pendingPatch = pendingPatch;
+      await emit(record, "needs_review", `${problem} Nothing was changed.`, hooks);
+      return;
+    }
+    const decision = await decide(record, pendingPatch, hooks);
+    if (!decision.approved) {
+      await emit(record, "needs_review", "You turned the fix down. Nothing was changed.", hooks);
+      return;
+    }
+    await writeChanges(changes);
+    record.canUndo = true;
+    hooks.onFixKept?.(changes);
+    await emit(record, "applying_fix", "Writing the fix.", hooks);
+    // The overlay looks for this sentence before it replays the flow.
+    await emit(
+      record,
+      "needs_review",
+      "Patch applied from captured same-tab failure evidence. Rerun the flow in the browser to verify the fix.",
       hooks,
-      { beforePath: "", afterPath: "" },
-      primaryFlow,
     );
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown agent failure.";
-    hooks.onLog?.(createLog("error", `local_failure_repair_aborted: ${message}`));
-    await emitStage(
-      config,
-      run,
-      "needs_review",
-      "The same-tab diagnosis could not finish automatically and needs review.",
-      hooks,
-      {
-        evidence: {
-          ...evidence,
-          consoleErrors: [...evidence.consoleErrors, message],
-          domNotes: [...evidence.domNotes, `Overlay failure reason: ${detail}`],
-        },
-        primaryFlow,
-      },
-    );
-    return;
+    await emit(record, "needs_review", error instanceof Error ? error.message : String(error), hooks);
   }
-
-  if (!localResult.continued || !localResult.patchSummary) {
-    return;
-  }
-
-  await emitStage(
-    config,
-    run,
-    "needs_review",
-    "Patch applied from captured same-tab failure evidence. Rerun the flow in the browser to verify the fix.",
-    hooks,
-    {
-      evidence: {
-        ...evidence,
-        domNotes: [...evidence.domNotes, `Overlay failure reason: ${detail}`],
-      },
-      patch: localResult.patchSummary,
-      screenshots: { beforePath: "", afterPath: "" },
-      primaryFlow,
-    },
-  );
 }
 
+/**
+ * The whole loop: plan the test if there is none, run it, find the cause of a
+ * failure, propose a fix, and after a yes apply it and test again. Only a fix
+ * that passes stays in the project. Every other one is undone.
+ */
 export async function runRepairLoop(input?: Partial<RunConfig>, hooks: RepairLoopHooks = {}) {
   const config = normalizeRunConfig(input);
-  await ensureProjectRoot(config.projectRoot);
-  const run = createRun(config);
-  const keepVisualBrowserOpen = config.visualPlayback.showCursor && !config.visualPlayback.headless;
-  let primaryFlow: FlowReplaySnapshot | null = null;
+  const record = createRecord(config);
+  let browser: Browser | null = null;
+  /** Edits that are on disk but not verified yet. */
+  let unproven: FileChange[] = [];
 
-  await emitStage(config, run, "observing", "Opening the app and executing the configured browser flow.", hooks);
-
-  const browser = await chromium.launch({
-    headless: config.visualPlayback.showCursor ? false : config.visualPlayback.headless,
-  });
+  const stopIfAsked = () => {
+    if (hooks.signal?.aborted) throw new Error("Stopped.");
+  };
+  const undoUnproven = async () => {
+    const leftAlone = await undoChanges(unproven);
+    unproven = [];
+    return leftAlone.length > 0
+      ? ` ${leftAlone.join(", ")} changed in the meantime, so check it by hand.`
+      : "";
+  };
+  const closeBrowser = () => void browser?.close().catch(() => {});
 
   try {
-    const page = await browser.newPage();
-    const flowCapture = await captureEvidence(page, config);
-    let evidence = flowCapture.evidence;
-    primaryFlow = flowCapture.flow;
-    const beforePath = await captureScreenshot(page, "before-repair.png");
-    run.retryCount = 1;
+    await ensureProjectRoot(config.projectRoot);
+    await assertAppIsUp(config.appUrl);
+    browser = await (hooks.launchBrowser ?? launchChromium)(config);
+    hooks.signal?.addEventListener("abort", closeBrowser, { once: true });
+    stopIfAsked();
 
-    await emitStage(
-      config,
-      run,
-      "analyzing",
-      "Collected browser evidence and starting project inspection.",
-      hooks,
-      {
-        evidence,
-        screenshots: { beforePath, afterPath: "" },
-        primaryFlow,
-      },
-    );
+    if (config.browserActions.length === 0) {
+      await emit(record, "planning", "Turning the goal into browser steps.", hooks);
+      const page = await browser.newPage();
+      await page.goto(config.appUrl, { waitUntil: "load" });
+      await page.waitForLoadState("networkidle", { timeout: 3000 }).catch(() => {});
+      const outline = await page.evaluate(outlinePage);
+      await page.close();
+      const plan = await planFlow(config, outline);
+      config.browserActions = plan.browserActions;
+      config.regressionChecks = config.regressionChecks.length > 0 ? config.regressionChecks : plan.regressionChecks;
+      stopIfAsked();
+    }
 
-    if (flowCapture.primaryFlowPassed) {
-      hooks.onLog?.(
-        createLog("info", "primary_flow_passed: Primary flow succeeded before repair. Skipping LLM targeting."),
-      );
+    const runPass = (pass: FlowStepEvent["pass"], shotPrefix: string) =>
+      runFlow(browser!, config, shotPrefix, (index, status, shot) => hooks.onStep?.({ pass, index, status, shot }));
 
-      await emitStage(
-        config,
-        run,
-        "running_regressions",
-        "Primary flow already passed. Running semantic regression checks without invoking repair.",
+    await emit(record, "observing", "Running the test in a clean browser.", hooks);
+    const firstRun = await runPass("first", "before");
+    stopIfAsked();
+    record.evidence = firstRun.evidence;
+    record.primaryFlow = firstRun.flow;
+    record.screenshots = { beforePath: firstRun.screenshot, afterPath: "" };
+
+    if (firstRun.passed) {
+      await emit(record, "running_regressions", "The test passed. Checking the other pages.", hooks);
+      record.regressions = await runRegressionChecks(browser, config, config.regressionChecks);
+      const failed = record.regressions.filter((entry) => !entry.passed);
+      await emit(
+        record,
+        failed.length === 0 ? "verified" : "needs_review",
+        failed.length === 0
+          ? "It works. Nothing needed fixing."
+          : `The test passed, but another page has a problem. ${failed[0].detail}`,
         hooks,
-        {
-          evidence,
-          screenshots: { beforePath, afterPath: beforePath },
-          primaryFlow,
-        },
-      );
-
-      const regressions = await runRegressionChecks(page, config, config.regressionChecks);
-      const allPassed = regressions.every((entry) => entry.passed);
-
-      await emitStage(
-        config,
-        run,
-        allPassed ? "verified" : "needs_review",
-        allPassed
-          ? "Primary flow already passed and regression checks stayed healthy."
-          : "Primary flow already passed, but one or more regression checks failed.",
-        hooks,
-        {
-          evidence,
-          screenshots: { beforePath, afterPath: beforePath },
-          regressions,
-          primaryFlow,
-        },
       );
       return;
     }
-    let currentBeforePath = beforePath;
-    let lastPatchSummary: PatchSummary | null = null;
 
-    while (run.retryCount <= (run.maxRetries ?? 3)) {
-      const repairResult = await driveRepairFromEvidence(
-        config,
-        run,
-        evidence,
-        page.url(),
+    await emit(record, "analyzing", firstRun.flow.failureReason ?? "The test failed.", hooks);
+    const previousAttempts: PreviousAttempt[] = [];
+    // What already failed before any edit can't be blamed on the fix.
+    let baseline: RegressionResult[] | null = null;
+    let lastProblem = "";
+
+    for (let attempt = 1; attempt <= config.maxRetries; attempt += 1) {
+      record.run.retryCount = attempt;
+      const { pendingPatch, changes, problem, regressionChecks } = await proposeFix(
+        record,
+        attempt,
+        firstRun.flow.finalUrl,
+        previousAttempts,
         hooks,
-        { beforePath: currentBeforePath, afterPath: "" },
-        primaryFlow,
       );
+      stopIfAsked();
 
-      if (!repairResult.continued || !repairResult.patchSummary) {
+      if (problem) {
+        lastProblem = problem;
+        previousAttempts.push(asAttempt("failed", problem, pendingPatch));
+        record.pendingPatch = { ...pendingPatch, edits: [] };
+        continue;
+      }
+
+      const decision = await decide(record, pendingPatch, hooks);
+      stopIfAsked();
+      if (!decision.approved) {
+        if (!decision.note?.trim()) {
+          await emit(record, "needs_review", "You turned the fix down. Nothing was changed.", hooks);
+          return;
+        }
+        lastProblem = "You turned the last fix down.";
+        previousAttempts.push(asAttempt("rejected", decision.note.trim(), pendingPatch));
+        continue;
+      }
+
+      if (!baseline) {
+        baseline = await runRegressionChecks(browser, config, config.regressionChecks);
+      }
+      // A page the model suggests only counts if it works before the fix.
+      const suggested = regressionChecks
+        .filter((check) => /^\/(?!\/)/.test(check.path))
+        .filter((check) => !config.regressionChecks.some((known) => known.path === check.path))
+        .slice(0, 3);
+      const suggestedBaseline = await runRegressionChecks(browser, config, suggested);
+      const checks: RegressionCheck[] = [
+        ...config.regressionChecks,
+        ...suggested.filter((_, index) => suggestedBaseline[index].passed),
+      ];
+      stopIfAsked();
+
+      unproven = changes;
+      await writeChanges(changes);
+      await emit(record, "applying_fix", `Changed ${pendingPatch.targetFiles.join(", ")}.`, hooks);
+      await emit(record, "retesting", "Running the same test again on the changed code.", hooks);
+
+      // A dev server may need a moment to rebuild, so a first miss isn't final.
+      let retest = await runPass("retest", `after-${attempt}`);
+      for (let wait = 1; !retest.passed && wait <= 2; wait += 1) {
+        stopIfAsked();
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        retest = await runPass("retest", `after-${attempt}`);
+      }
+      stopIfAsked();
+      record.primaryFlow = retest.flow;
+      record.screenshots = { ...record.screenshots, afterPath: retest.screenshot };
+
+      let failure = retest.passed ? "" : (retest.flow.failureReason ?? "The test still fails.");
+      if (retest.passed) {
+        await emit(record, "running_regressions", "The test passes. Checking that nothing else broke.", hooks);
+        const results = await runRegressionChecks(browser, config, checks);
+        const failedBefore = baseline;
+        record.regressions = results.map((result, index) => ({
+          ...result,
+          ...(failedBefore[index] && !failedBefore[index].passed ? { failedBefore: true } : {}),
+        }));
+        const broken = record.regressions.find((result) => !result.passed && !result.failedBefore);
+        failure = broken ? `The test passes, but the fix broke another page. ${broken.detail}` : "";
+      }
+      stopIfAsked();
+
+      if (!failure) {
+        unproven = [];
+        record.canUndo = true;
+        hooks.onFixKept?.(changes);
+        await emit(record, "verified", "Fixed. The same test passes now, and nothing else broke.", hooks);
         return;
       }
 
-      lastPatchSummary = repairResult.patchSummary;
-
-      await emitStage(
-        config,
-        run,
-        "rebuilding",
-        "Waiting for the local app to reload the updated code.",
-        hooks,
-        {
-          evidence,
-          patch: repairResult.patchSummary,
-          screenshots: { beforePath: currentBeforePath, afterPath: "" },
-          primaryFlow,
-        },
-      );
-
-      await page.reload({ waitUntil: "networkidle" });
-
-      await emitStage(
-        config,
-        run,
-        "retesting",
-        "Replaying the primary flow after the approved patch.",
-        hooks,
-        {
-          evidence,
-          patch: repairResult.patchSummary,
-          screenshots: { beforePath: currentBeforePath, afterPath: "" },
-          primaryFlow,
-        },
-      );
-
-      const replayCapture = await captureEvidence(page, config);
-      evidence = replayCapture.evidence;
-      primaryFlow = replayCapture.flow;
-      const afterPath = await captureScreenshot(page, "after-repair.png");
-
-      if (replayCapture.primaryFlowPassed) {
-        await emitStage(
-          config,
-          run,
-          "running_regressions",
-          "Running semantic regression checks on nearby flows.",
-          hooks,
-          {
-            evidence,
-            patch: repairResult.patchSummary,
-            screenshots: { beforePath: currentBeforePath, afterPath },
-            primaryFlow,
-          },
-        );
-
-        const regressionChecks =
-          repairResult.regressionChecks.length > 0 ? repairResult.regressionChecks : config.regressionChecks;
-        const regressions = await runRegressionChecks(page, config, regressionChecks);
-        const allPassed = regressions.every((entry) => entry.passed);
-
-        await emitStage(
-          config,
-          run,
-          allPassed ? "verified" : "needs_review",
-          allPassed
-            ? "Primary flow passed and semantic regression checks stayed healthy."
-            : "Primary flow passed, but one or more regression checks failed.",
-          hooks,
-          {
-            evidence,
-            patch: repairResult.patchSummary,
-            screenshots: { beforePath: currentBeforePath, afterPath },
-            regressions,
-            primaryFlow,
-          },
-        );
-        return;
+      const note = await undoUnproven();
+      record.regressions = [];
+      lastProblem = failure;
+      previousAttempts.push(asAttempt("failed", failure, pendingPatch));
+      if (attempt < config.maxRetries) {
+        await emit(record, "analyzing", `That fix didn't hold, so it was undone. ${failure}${note}`, hooks);
+      } else if (note) {
+        lastProblem = `${failure}${note}`;
       }
-
-      if ((run.retryCount ?? 1) >= (run.maxRetries ?? 3)) {
-        await emitStage(
-          config,
-          run,
-          "needs_review",
-          "Reform applied patches and replayed the flow, but the expected result still did not occur within the retry limit.",
-          hooks,
-          {
-            evidence,
-            patch: repairResult.patchSummary,
-            screenshots: { beforePath: currentBeforePath, afterPath },
-            primaryFlow,
-          },
-        );
-        return;
-      }
-
-      run.retryCount = (run.retryCount ?? 1) + 1;
-      currentBeforePath = afterPath;
-      await emitStage(
-        config,
-        run,
-        "analyzing",
-        "The replay still failed after the latest patch. Continuing with another repair cycle using the updated evidence.",
-        hooks,
-        {
-          evidence,
-          patch: lastPatchSummary,
-          screenshots: { beforePath: currentBeforePath, afterPath: "" },
-          primaryFlow,
-        },
-      );
     }
+
+    await emit(
+      record,
+      "needs_review",
+      `No fix worked in ${config.maxRetries} tries, and your files are as they were. ${lastProblem}`,
+      hooks,
+    );
   } catch (error) {
-    hooks.onLog?.(createLog("error", error instanceof Error ? error.message : "Unknown agent failure."));
-    await emitStage(config, run, "needs_review", "The repair loop hit a blocker and needs review.", hooks, {
-      evidence: {
-        consoleErrors: [String(error)],
-        networkFailures: [],
-        domNotes: [],
-      },
-      primaryFlow,
-    });
-    throw error;
+    const note = unproven.length > 0 ? await undoUnproven() : "";
+    const message = hooks.signal?.aborted
+      ? "Stopped. Your files are as they were."
+      : error instanceof Error
+        ? error.message
+        : String(error);
+    hooks.onLog?.(createLog("error", message));
+    await emit(record, "needs_review", `${message}${note}`, hooks);
   } finally {
-    if (!keepVisualBrowserOpen) {
-      await browser.close();
+    hooks.signal?.removeEventListener("abort", closeBrowser);
+    if (config.visualPlayback.showCursor && !hooks.signal?.aborted) {
+      hooks.onLog?.(createLog("info", "The browser window stays open for you to look at. Close it when you're done."));
     } else {
-      hooks.onLog?.(
-        createLog(
-          "info",
-          "visual_browser_left_open: Leaving the visible browser session open for inspection. Close it manually when done.",
-        ),
-      );
+      closeBrowser();
     }
   }
 }

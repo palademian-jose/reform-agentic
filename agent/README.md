@@ -1,10 +1,5 @@
 # Agent
 
-The agent service is responsible for:
-
-- accepting a natural-language goal
-- running the browser flow
-- collecting failure evidence
-- mapping evidence to likely files
-- generating a constrained patch
-- rebuilding and retesting
+The service behind Reform's page. It plans a browser test from a goal, runs it,
+finds the cause of a failure, proposes an edit, and after a yes applies the
+edit and tests again. See the main README for how the parts fit together.

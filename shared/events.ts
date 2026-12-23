@@ -3,7 +3,7 @@ import type {
   GoalRun,
   PatchSummary,
   RepairStage,
-} from "./types";
+} from "./types.ts";
 
 export interface RepairStatusEvent {
   run: GoalRun;

@@ -1,5 +1,10 @@
 # Reform Iframe Isolation Plan
 
+> Status: Reform now has its own page, served by the agent, so an app reload no
+> longer resets it. That page shows pictures of the app instead of an iframe.
+> The overlay and Edit Mode still run inside the app, so the frame bridge below
+> is still to do.
+
 ## Goal
 
 Move Reform out of the target app's page context so target-app dev-server reloads do not destroy Reform itself.

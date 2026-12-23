@@ -4,20 +4,21 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node --env-file=../.env --import tsx src/runGoal.ts",
-    "start": "node --env-file=../.env --import tsx src/runGoal.ts",
-    "server": "node --env-file=../.env --import tsx src/server.ts",
-    "test": "node --import tsx --test src/*.test.ts"
+    "start": "node src/runGoal.ts",
+    "server": "node src/server.ts",
+    "test": "node --test \"src/*.test.ts\" \"test/*.test.ts\"",
+    "shots": "node test/pageShots.ts",
+    "typecheck": "tsc -p ."
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.24.0",
     "@reform/shared": "0.0.1",
-    "playwright": "^1.53.1",
-    "ws": "^8.18.3"
+    "playwright": "^1.63.0"
   },
   "devDependencies": {
+    "@types/jsdom": "^30.0.0",
     "@types/node": "^22.15.30",
-    "@types/ws": "^8.18.1",
-    "tsx": "^4.19.2",
-    "typescript": "^5.6.3"
+    "jsdom": "^31.3.0",
+    "typescript": "^5.8.3"
   }
 }

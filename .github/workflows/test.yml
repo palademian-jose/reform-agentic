@@ -1,0 +1,42 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  chromium:
+    name: Test in Chromium
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run typecheck
+      - run: npm test
+        if: ${{ !cancelled() }}
+        env:
+          # Without this the tests would quietly use the stand-in if Chromium didn't start.
+          REFORM_TEST_BROWSER: chromium
+      - name: Take pictures of Reform's page
+        if: ${{ !cancelled() }}
+        run: npm run --workspace @reform/agent shots
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: reform-page
+          path: agent/runtime/page-shots
+          retention-days: 14

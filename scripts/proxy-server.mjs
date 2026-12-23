@@ -36,6 +36,34 @@ function parseArgs(argv) {
   return options;
 }
 
+// These describe one connection, not the content, so they can't be passed along.
+const connectionHeaders = ["connection", "keep-alive", "transfer-encoding", "te", "upgrade", "proxy-connection"];
+
+function requestHeaders(incoming) {
+  const headers = { ...incoming };
+  for (const name of [...connectionHeaders, "host", "content-length", "accept-encoding", "expect"]) {
+    delete headers[name];
+  }
+  return headers;
+}
+
+function responseHeaders(upstream) {
+  const headers = new Headers(upstream.headers);
+  // fetch has already unpacked the body, so its old length and encoding are wrong now.
+  for (const name of [
+    ...connectionHeaders,
+    "content-length",
+    "content-encoding",
+    "content-security-policy",
+    "content-security-policy-report-only",
+    "set-cookie",
+  ]) {
+    headers.delete(name);
+  }
+  const cookies = upstream.headers.getSetCookie();
+  return { ...Object.fromEntries(headers), ...(cookies.length > 0 ? { "set-cookie": cookies } : {}) };
+}
+
 function isHtml(contentType) {
   return typeof contentType === "string" && contentType.includes("text/html");
 }
@@ -87,26 +115,23 @@ async function main() {
 
       const upstream = await fetch(upstreamUrl, {
         method,
-        headers: request.headers,
+        headers: requestHeaders(request.headers),
         body,
         redirect: "manual",
       });
 
-      const headers = new Headers(upstream.headers);
-      headers.delete("content-length");
-      headers.delete("content-security-policy");
-      headers.delete("content-security-policy-report-only");
+      const headers = responseHeaders(upstream);
 
-      if (isHtml(headers.get("content-type"))) {
+      if (isHtml(headers["content-type"])) {
         const html = await upstream.text();
         const injected = injectOverlay(html, options.overlayUrl);
-        response.writeHead(upstream.status, Object.fromEntries(headers.entries()));
+        response.writeHead(upstream.status, headers);
         response.end(injected);
         return;
       }
 
       const buffer = Buffer.from(await upstream.arrayBuffer());
-      response.writeHead(upstream.status, Object.fromEntries(headers.entries()));
+      response.writeHead(upstream.status, headers);
       response.end(buffer);
     } catch (error) {
       response.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
